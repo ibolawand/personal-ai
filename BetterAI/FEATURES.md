@@ -170,7 +170,17 @@ Settings live in `ui/settings.py`.
     hover only while the window is wide anyway (the text box open, a card or a fresh bubble).
   - **Small things that make her feel alive:** a big jump of her gaze comes with a blink, as in people (it hides the
     eyes snapping across); a wave lifts the elbow to a little below her shoulder, swung forward, with the forearm
-    up beside her face (not the whole arm out level with her shoulder).
+    up beside her face (not the whole arm out level with her shoulder). Subtle zero-allocation micro-animations run
+    underneath without moving anchored wrists or planted feet: while thinking, her free left thumb gently rubs her
+    index fingertip in intermittent bouts (`fingerMicroLife` in `ui/avatar/logic.mjs`); while perched on a window or
+    sitting on the floor, one hand occasionally ripples or taps a finger on the surface (or taps on the beat when music
+    plays); her fox-ear tufts flick aperiodically at rest and perk immediately when your voice starts, a new window
+    appears, typing begins, or the cursor approaches (`tuftTwitchStep` in `ui/avatar/atmosphere.mjs`); hovering near
+    her after being away cues a warm head-tilt, brow/smile, and tail-tip micro-perk (`hoverNoticeStep` in
+    `ui/avatar/presence.mjs`, `hoverPerk` in `ui/avatar/tail.mjs`); watching you type wraps her reading gaze across
+    lines and tilts her head inquisitively during mid-sentence pauses (`typingMicro` in `ui/avatar/logic.mjs`); and
+    long quiet company adds staggered deeper breaths (`quietMicroBreath`) while active listening tracks your live voice
+    contour (`listenContour` in `ui/avatar/presence.mjs`).
   - **Expressions and mannerisms are layered:** a smile is the mouth plus a cheek raise plus a little eye squint;
     curiosity lifts the brows and widens the eyes, with a 3° head tilt; thinking presses the mouth and lets the eyes
     dart up and aside; listening keeps a soft smile and slows her blinks. Each part eases in fast and lets go more
@@ -722,7 +732,7 @@ Settings live in `ui/settings.py`.
   - **She holds up your next test:** when WebUntis has a test in the next 7 days, now and then (at most once an
     hour, while she stands free and nothing's going on) she holds up a small paper card in both hands with the
     subject and when ("Maths · Thursday"), smiles at you and puts it away. The card is drawn in code in her style
-    (bent paper, dark outline, a little star; `placeCard`/`drawCard` in `ui/avatar/avatar.js`, the gesture
+    (bent paper, dark outline, a little star; `ui/avatar/card.mjs`, the gesture
     `showCard` in `logic.mjs`) and stays in her grip because it is placed between her hands every frame; a long
     subject is cut short with "…" rather than shrunk unreadably. A test dated today counts as written once school is
     over (the card and her greeting show the next one). The next test comes from the companion loop
@@ -734,7 +744,7 @@ Settings live in `ui/settings.py`.
     it with a little snap and smiles up at it, rests it on her right shoulder, twirls it twice, then closes it and
     puts it away (16 s; `umbrellaMotion` in `ui/avatar/logic.mjs`, the arm fitted on her model). The umbrella is
     built in code in her colours (8 pink and lilac panels with a scalloped rim, dark rib lines, a J-handle;
-    `placeUmbrella`/`shapeCanopy` in `ui/avatar/avatar.js`) and placed in her hand every frame, turning with her.
+    `ui/avatar/umbrella.mjs`) and placed in her hand every frame, turning with her.
     Interrupted, it folds and goes with her arm. Like the card, it works with `ARIA_COMPANION=0` too.
   - **Bobs to music** (`Engines/Beat.py`, `bobMotion` in `ui/avatar/logic.mjs`, `tests/test_beat.py`): while another
     app plays music with a steady beat (Spotify, YouTube, anything), her head nods on the beat, she sways side to

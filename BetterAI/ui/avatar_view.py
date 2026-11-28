@@ -19,7 +19,9 @@ import os
 import time
 
 AVATAR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "avatar")
-PAGE_FILES = ("avatar.html", "avatar.js", "logic.mjs", "figure.mjs", "vrmrig.mjs", "piano.mjs", "presence.mjs", "focusdesk.mjs", "atmosphere.mjs", "postfx.mjs", "scene_props.mjs", "desktop_elements.mjs")
+PAGE_FILES = ("avatar.html", "avatar.js", "logic.mjs", "figure.mjs", "vrmrig.mjs", "piano.mjs", "presence.mjs", "focusdesk.mjs", "atmosphere.mjs", "postfx.mjs", "scene_props.mjs", "desktop_elements.mjs", "orbit.mjs", "card.mjs", "umbrella.mjs", "piano_play.mjs",
+              "world.mjs", "her.mjs", "frame_behaviour.mjs", "frame_attention.mjs", "frame_feet.mjs", "frame_pose.mjs",
+              "frame_face.mjs", "frame_hands.mjs", "frame_finish.mjs")
 VENDOR_FILES = ("three.module.js", "three.core.js", "three-vrm.module.js", "addons/loaders/GLTFLoader.js",
                 "addons/utils/BufferGeometryUtils.js", "addons/utils/SkeletonUtils.js")     # see vendor/VERSIONS.md
 BOX_FIGURE = (300, 400)     # the built-in figure is short and wide

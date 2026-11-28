@@ -28,8 +28,8 @@ test('every bone her code moves gets the clip, and every bone has its parent in 
   assert.ok(MASKS.stand.head < 1 && MASKS.stand.neck < 1);           // where she looks stays hers
   // talking she keeps the standing clip; the looping talking clip waved her hands at her chin
   assert.ok(!keys.includes('standTalk'));
-  const avatarJs = readFileSync(new URL('./avatar.js', import.meta.url), 'utf8');
-  assert.ok(/\['stand', clipClock, standClipW, 'stand'\]/.test(avatarJs) && !/standTalk/.test(avatarJs));
+  const clipsJs = readFileSync(new URL('./frame_attention.mjs', import.meta.url), 'utf8');   // (stepClips)
+  assert.ok(/\['stand', clipClock, standClipW, 'stand'\]/.test(clipsJs) && !/standTalk/.test(clipsJs));
   // the stance is narrowed, never widened, and turned to face her viewer
   assert.ok(STANCE.stand.wide > 0 && STANCE.stand.wide < 1 && STANCE.stand.step > 0 && STANCE.stand.step < 1);
 });
