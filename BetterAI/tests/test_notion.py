@@ -205,3 +205,61 @@ def test_tables_toggles_and_scripts_are_read_in_order():
             '<details open=""><summary>Question</summary><div data-type="detailsContent"><p>Answer</p></div></details>'
             '<p>H<sub>2</sub>O and m<sup>2</sup></p>')
     assert html_to_text(note) == "Marks\nFach | Note\nBio | 5.5 (Test)\nQuestion\nAnswer\nH2O and m^2"
+
+
+def test_set_launcher_is_stored(notion):
+    notion.set_launcher("/x/aria.sh")
+    assert notion._state("aria_launcher") == "/x/aria.sh"
+
+
+def test_notebooks_and_their_notes(notion):
+    with notion._conn() as c:
+        uid = notion.user_id
+        c.execute("INSERT INTO FOLDERS (id, name, userID) VALUES (1, 'databases', ?)", (uid,))
+        c.execute("INSERT INTO FOLDERS (id, name, userID) VALUES (2, 'Analysis', ?)", (uid,))
+        c.execute("INSERT INTO FOLDERS (id, name, parentID, userID) VALUES (3, 'SQL', 1, ?)", (uid,))
+        c.execute("INSERT INTO FOLDERS (id, name, userID) VALUES (4, 'Not mine', ?)", (uid + 1,))
+    a, b, loose = (notion._create_note(t, "<p>x</p>") for t in ("Normal forms", "Joins", "Loose"))
+    with notion._conn() as c:
+        c.execute("UPDATE notes SET folderID = 1 WHERE id = ?", (a,))
+        c.execute("UPDATE notes SET folderID = 3 WHERE id = ?", (b,))
+    assert notion.notebooks() == [{"id": 2, "name": "Analysis"}, {"id": 1, "name": "databases"}]
+    assert sorted(n["title"] for n in notion.notebook_notes(1)) == ["Joins", "Normal forms"]
+    assert notion.notebook_notes(2) == [] and notion.notebook_notes(99) == []
+
+
+def test_open_mynotion_matches_notebooks_and_uses_on_room_when_connected(notion, monkeypatch, tmp_path):
+    from Engines import NotionEngine
+    bin_path = tmp_path / "MyNotion"
+    bin_path.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(NotionEngine, "MYNOTION_BIN", str(bin_path))
+
+    spawned = []
+    monkeypatch.setattr(NotionEngine.subprocess, "Popen", lambda cmd, **kw: spawned.append(cmd))
+
+    with notion._conn() as c:
+        uid = notion.user_id
+        c.execute("INSERT INTO FOLDERS (id, name, userID) VALUES (4, 'Biology', ?)", (uid,))
+        c.execute("INSERT INTO FOLDERS (id, name, userID) VALUES (5, 'Analysis', ?)", (uid,))
+    bio_note = notion._create_note("Biology", "<p>Cell structure</p>")
+    notion._create_note("Biology Lecture 1", "<p>Notes</p>")
+
+    assert notion.has_notebook("Biology") is True
+    assert notion.has_notebook("nonexistent") is False
+
+    # Connected MyNotion: open_book goes through on_room without spawning --open=book:4 (preserves 3D shelf animation)
+    queued = []
+    out = notion.open_mynotion("Biology notebook", on_room=lambda ev: queued.append(ev) or True)
+    assert "Biology" in out and "notebook" in out.lower()
+    assert queued == [{"type": "open_book", "folder_id": 4}]
+    assert spawned == []
+
+    # Exact note name without 'notebook' still opens that note cleanly
+    assert notion.open_mynotion("Biology", on_room=lambda ev: queued.append(ev) or True) == "Opening 'Biology' in MyNotion."
+    assert spawned[-1] == [str(bin_path), f"--open=note:{bio_note}"]
+
+    # Disconnected MyNotion: notebook falls back to CLI --open=book:<id>
+    spawned.clear()
+    out2 = notion.open_mynotion("Analysis", on_room=lambda ev: False)
+    assert "Analysis" in out2
+    assert spawned == [[str(bin_path), "--open=book:5"]]

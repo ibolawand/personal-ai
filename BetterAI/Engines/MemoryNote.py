@@ -158,6 +158,7 @@ class MemoryNote:
 
     def clean_up(self, llm=None):
         """Tool: 'clean up your memory'. Suggests what to forget; Lala confirms with yes/no."""
+        self.sync()
         llm = llm or self.llm
         facts = self.memory.get_memories(MAX_FACTS)
         if not facts or not llm:
@@ -181,6 +182,7 @@ class MemoryNote:
         return do()
 
     def forget(self, what: str):
+        self.sync()
         what = (what or "").strip()
         facts = self.memory.get_memories(MAX_FACTS)
         if not facts:

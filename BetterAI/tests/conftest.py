@@ -21,6 +21,18 @@ from pathlib import Path
 # must happen before any Aria module computes its cache paths
 _CACHE = tempfile.mkdtemp(prefix="aria-test-cache-")
 os.environ["XDG_CACHE_HOME"] = _CACHE
+os.environ["XDG_CONFIG_HOME"] = _CACHE + "/config"
+
+# sounddevice initializes PortAudio at import time, which can hang on a headless host.
+# Fast tests use FakeStream; accidental hardware access should fail explicitly.
+def _no_audio_device(*args, **kwargs):
+    raise AssertionError("Tests must stub audio device access")
+
+
+_sounddevice = types.ModuleType("sounddevice")
+_sounddevice.InputStream = _no_audio_device
+_sounddevice.query_devices = _no_audio_device
+sys.modules["sounddevice"] = _sounddevice
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -153,16 +165,13 @@ def aria(notion):
     a.arduino = None
     a.emotions = types.SimpleNamespace(process=lambda t: None, get_mood_label=lambda: "neutral")
     a.memory = types.SimpleNamespace(log_mood=lambda m: None, save_message=lambda r, c: None,
-                                     load_history=lambda limit=6: [])
+                                     load_history=lambda limit=6, within_hours=None: [])
     a.confirm = Confirmer()
-    a._recent = deque(maxlen=6)
+    a._recent = deque(maxlen=12)
     a._session_convo = []
     a.session_msgs = 0
     a._pending_state = None
     a._last_reply = ""
-    a._session_hint = None
-    a._review = None
-    a._initiative_active = None
     a.last_talked = 0
     a.awake = False
     a.screen = types.SimpleNamespace(read_clipboard=lambda: "", copy_to_clipboard=lambda t: "Copied.")
@@ -180,3 +189,22 @@ def aria(notion):
             return f"I'll remind you to {text} later."
     a.reminders = _Rem()
     return a
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_qt_after_test():
+    """Qt tests share one QApplication; leaving their top-level widgets alive until interpreter exit makes
+    QtWebEngine/Qt tear down widgets after the event loop has gone and segfaults pytest (exit 139). Close and
+    delete them while the application is still healthy."""
+    yield
+    try:
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is None:
+            return
+        for widget in list(app.topLevelWidgets()):
+            widget.close()
+            widget.deleteLater()
+        app.processEvents()
+    except Exception:
+        pass

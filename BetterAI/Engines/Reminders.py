@@ -56,6 +56,21 @@ DAY_KEYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 
+def _day_is_repeat(day: str) -> bool:
+    """Only treat `day` as a repeat when it actually asks for repetition ('mondays', 'every monday', 'weekdays',
+    'monday and thursday'), not a single one-off weekday like 'monday' or 'next friday'."""
+    s = str(day or "").strip().lower()
+    if not s:
+        return False
+    if re.search(r"\b(every|each|daily|weekly|monthly|week ?days?|work ?days?)\b", s):
+        return True
+    plural = [name.lower() + "s" for name in DAY_NAMES]
+    if any(re.search(rf"\b{p}\b", s) for p in plural):
+        return True
+    days = [k for k, name in zip(DAY_KEYS, DAY_NAMES) if re.search(rf"\b{name.lower()}s?\b|\b{k}\b", s)]
+    return len(days) > 1
+
+
 def parse_repeat(text):
     """'every day' -> daily, 'weekdays' -> weekdays, 'every week' -> weekly, 'monthly',
     'every monday and thursday' / 'mondays' -> 'mon,thu'. None = no repeat, False = not understood."""
@@ -166,7 +181,10 @@ class Reminders:
     # ── Tool handlers ─────────────────────────────────────────────────────────
 
     def set_timer(self, minutes, label: str = ""):
-        seconds = float(minutes) * 60
+        try:
+            seconds = float(minutes) * 60
+        except (TypeError, ValueError):
+            return "How many minutes should the timer be?"
         if seconds <= 0:
             return "Timer length has to be more than zero."
         label = (label or "").strip()
@@ -178,13 +196,19 @@ class Reminders:
         rep = parse_repeat(repeat)
         if rep is False:
             return f"I can repeat reminders every day, on weekdays, every week, every month or on certain weekdays — not '{repeat}'."
-        if rep is None and day and parse_repeat(day):          # "mondays" given as the day
+        if rep is None and day and _day_is_repeat(day):        # "mondays" / "every monday" given as the day
             rep = parse_repeat(day)
             day = None
         if rep:
             return self._set_repeating(text, at_time, day, rep)
         if in_minutes not in (None, ""):
-            due = time.time() + float(in_minutes) * 60
+            try:
+                mins = float(in_minutes)
+            except (TypeError, ValueError):
+                return "How many minutes from now should I remind you?"
+            if mins <= 0:
+                return "Reminder time has to be in the future."
+            due = time.time() + mins * 60
         elif day not in (None, "", "today"):
             # "monday at 10" / "tomorrow" (no time -> 09:00); same date words as the calendar
             from Engines.NotionEngine import parse_day
@@ -270,9 +294,14 @@ class Reminders:
 
     def snooze(self, minutes=5):
         r = self.last_fired
-        if not r or r["kind"] == "focus":
+        if not r or r["kind"] in ("focus", "focusbreak"):
             return "There's nothing to snooze."
-        seconds = float(minutes or 5) * 60
+        try:
+            seconds = float(minutes if minutes not in (None, "") else 5) * 60
+        except (TypeError, ValueError):
+            return "How many minutes should I snooze it for?"
+        if seconds <= 0:
+            return "Snooze length has to be more than zero."
         self.add(r["text"], r["kind"], time.time() + seconds)
         return f"Snoozed '{r['text']}' for {_fmt_delta(seconds)}."
 

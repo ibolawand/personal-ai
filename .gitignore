@@ -1,6 +1,8 @@
 .venv
 .env
 BetterAI/aria_memory.db
+BetterAI/aria_memory.db-*
+BetterAI/voice_*.wav
 BetterAI/.cache
 BetterAI/SherryModel
 BetterAI/ariu
@@ -8,3 +10,10 @@ __pycache__/
 *.pyc
 BetterAI/aria_faces/
 BetterAI/tidy_downloads_log.json
+*.vrm
+*.vroid
+BetterAI/ui/avatar/motions/*.fbx
+
+# donor face models (big, not ours to ship in the repo)
+BetterAI/52blendshapes-for-VRoid-face-main/
+BetterAI/shots/

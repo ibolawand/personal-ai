@@ -24,7 +24,7 @@ SORRY = "Something went wrong on my side. Try again in a moment."
 PHONE_TOOLS = {
     # notes, lists, calendar
     "add_note", "add_to_list", "add_todo", "read_note", "search_notes", "list_notes", "remove_from_list", "check_off",
-    "clear_list", "save_as_note", "restore_note", "set_due", "get_due",
+    "clear_list", "save_as_note", "restore_note", "set_due", "get_due", "check_solution",
     "get_events", "add_event", "move_event", "delete_event", "daily_briefing",
     # reminders
     "set_reminder", "list_reminders", "cancel_reminder", "snooze_reminder",
@@ -112,7 +112,15 @@ class TelegramBot:
     def send(self, text, chat=None):
         for part in _split(text or "") or ["…"]:
             try:
-                self.http.post(self._url("sendMessage"), json={"chat_id": chat or self.owner, "text": part}, timeout=20)
+                r = self.http.post(self._url("sendMessage"), json={"chat_id": chat or self.owner, "text": part}, timeout=20)
+                if r is not None and getattr(r, "status_code", 200) >= 400:
+                    print(f"[Telegram] couldn't send: HTTP {r.status_code}")
+                    return False
+                if r is not None and hasattr(r, "json"):
+                    data = r.json()
+                    if isinstance(data, dict) and data.get("ok") is False:
+                        print(f"[Telegram] couldn't send: {self._clean(data.get('description', ''))}")
+                        return False
             except Exception as e:
                 print(f"[Telegram] couldn't send: {self._clean(e)}")
                 return False
@@ -127,6 +135,9 @@ class TelegramBot:
             data = self.http.get(self._url("getUpdates"), params=params, timeout=wait_s + 10).json()
         except Exception as e:
             print(f"[Telegram] not reachable: {self._clean(e)}")
+            return False
+        if not isinstance(data, dict) or data.get("ok") is False:
+            print(f"[Telegram] API error: {self._clean(data.get('description', '') if isinstance(data, dict) else data)}")
             return False
         for u in data.get("result", []):
             self.offset = u["update_id"] + 1

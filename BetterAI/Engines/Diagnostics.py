@@ -32,6 +32,9 @@ PROBLEM_NAMES = {
     "corrected": "you corrected her",
     "claimed_no_tool": "said she did something without doing it (retried)",
     "missing_tool": "said she can't, retried with all tools",
+    "steered": "picked the wrong tool, put right in code",
+    "stt_gpu_full": "graphics card full, speech recognition used the CPU",
+    "stt_gpu_lost": "graphics card went away, speech recognition moved to the CPU",
     "rewritten": "stock or repeated reply, rewritten",
     "empty_reply": "the model said nothing",
     "tool_error": "a tool failed",
@@ -62,6 +65,8 @@ def timing(**parts):
     t = {k: round(v, 2) for k, v in parts.items() if isinstance(v, (int, float))}
     if "first_audio" in t:
         t["starts_after"] = round(t.get("silence_wait", 0) + t.get("transcribe", 0) + t["first_audio"], 2)
+        if "first_sentence" in t and "tts_first" not in t:
+            t["tts_first"] = round(max(0.0, t["first_audio"] - t["first_sentence"]), 2)
     _write({"type": "timing", **t, **{k: v for k, v in parts.items() if not isinstance(v, (int, float))}})
 
 
@@ -106,6 +111,9 @@ def report(days=7) -> str:
         lines.append(f"  silence wait       {_fmt([t['silence_wait'] for t in times if 'silence_wait' in t])}")
         lines.append(f"  understanding you  {_fmt([t['transcribe'] for t in times if 'transcribe' in t])}")
         lines.append(f"  first sentence     {_fmt([t['first_sentence'] for t in times if 'first_sentence' in t])}")
+        tts_vals = [t["tts_first"] for t in times if "tts_first" in t]
+        if tts_vals:
+            lines.append(f"  first voice        {_fmt(tts_vals)}")
         slow = sorted((t for t in times if t.get("starts_after")), key=lambda t: -t["starts_after"])[:3]
         if slow:
             lines.append("  slowest: " + "; ".join(
@@ -121,6 +129,15 @@ def report(days=7) -> str:
             when = time.strftime("%a %H:%M", time.localtime(p["at"]))
             lines.append(f"  {when}  {p['kind']}: {p.get('detail', '')}")
     return "\n".join(lines)
+
+
+def card(aria, days=7):
+    """Local timings plus service checks; callers run this outside the Qt thread."""
+    from Engines.Health import Health
+    checks = Health(aria).checks()
+    lines = [report(days), "", "Services:"]
+    lines.extend(f"{'✓' if ok else '⚠'} {name}: {detail}" for name, ok, detail in checks)
+    return {"type": "diagnostics", "title": "How Aria is running", "text": "\n".join(lines)}
 
 
 if __name__ == "__main__":

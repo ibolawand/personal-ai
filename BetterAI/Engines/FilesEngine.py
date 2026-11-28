@@ -218,7 +218,12 @@ class FilesEngine:
     def _search(self, query: str, kind: str = None, days=None, folders=False, limit=8):
         q_words = [w for w in _words(query or "") if w not in {"the", "my", "a", "file", "files", "folder"}]
         exts = KINDS.get((kind or "").lower().rstrip("s")) or KINDS.get((kind or "").lower())
-        cutoff = time.time() - float(days) * 86400 if days not in (None, "", 0) else None
+        cutoff = None
+        if days not in (None, "", 0):
+            try:
+                cutoff = time.time() - float(days) * 86400
+            except (TypeError, ValueError):
+                cutoff = None
         scored, seen = [], 0
         for root in self.roots:
             for dirpath, dirnames, filenames in os.walk(root):
@@ -296,6 +301,9 @@ class FilesEngine:
         return f"Opening {p.name}."
 
     def open_folder(self, name: str):
+        name = (name or "").strip()
+        if not name:
+            return "Which folder should I open?"
         hits = self._search(name, folders=True, limit=1)
         target = hits[0][1] if hits else next((r for r in self.roots if name.lower() in r.name.lower()), None)
         if not target:
@@ -359,6 +367,8 @@ class FilesEngine:
 
     def _tidy_plan(self):
         dl = HOME / "Downloads"
+        if not dl.is_dir():
+            return []
         plan = []
         for f in dl.iterdir():
             if not f.is_file() or f.name.startswith(".") or f.suffix in (".part", ".crdownload"):
@@ -398,7 +408,12 @@ class FilesEngine:
     def undo_tidy_downloads(self):
         if not TIDY_LOG.exists():
             return "There's no tidy to undo."
-        moved = json.loads(TIDY_LOG.read_text())["moved"]
+        try:
+            moved = json.loads(TIDY_LOG.read_text()).get("moved") or []
+        except (OSError, ValueError, AttributeError):
+            return "There's no tidy to undo."
+        if not moved:
+            return "There's no tidy to undo."
 
         def do():
             n = 0
@@ -406,6 +421,6 @@ class FilesEngine:
                 if Path(final).exists() and not Path(src).exists():
                     shutil.move(final, src)
                     n += 1
-            TIDY_LOG.unlink()
+            TIDY_LOG.unlink(missing_ok=True)
             return f"Put {n} files back where they were."
         return self.confirm.request(f"move {len(moved)} files back to the top of Downloads", do)

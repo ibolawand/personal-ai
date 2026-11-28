@@ -45,19 +45,21 @@ class HomeAssistantController:
     """
 
     def __init__(self):
-        if not HA_TOKEN:
+        token = os.environ.get("HA_TOKEN") or HA_TOKEN
+        self._url = (os.environ.get("HA_URL") or HA_URL).rstrip("/")
+        if not token:
             raise RuntimeError("not configured (set HA_TOKEN in Engines/.env to enable)")
         self._headers = {
-            "Authorization": f"Bearer {HA_TOKEN}",
+            "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
         }
         self._ok = self._check_connection()
         if not self._ok:
-            raise RuntimeError(f"server not reachable at {HA_URL}")
+            raise RuntimeError(f"server not reachable at {self._url}")
 
     def _check_connection(self) -> bool:
         try:
-            r = requests.get(f"{HA_URL}/api/", headers=self._headers, timeout=5)
+            r = requests.get(f"{self._url}/api/", headers=self._headers, timeout=5)
             if r.status_code == 200:
                 print("[HomeAssistant] Connected.")
                 return True
@@ -65,7 +67,7 @@ class HomeAssistantController:
                 print(f"[HomeAssistant] Connection failed: HTTP {r.status_code}")
                 return False
         except requests.RequestException as e:
-            print(f"[HomeAssistant] Could not reach HA at {HA_URL}: {e}")
+            print(f"[HomeAssistant] Could not reach HA at {self._url}: {e}")
             return False
 
     def speak_on_phone(self, text: str) -> bool:
@@ -86,10 +88,10 @@ class HomeAssistantController:
         if not self._ok:
             return None
         try:
-            r = requests.get(f"{HA_URL}/api/states/{entity_id}", headers=self._headers, timeout=5)
+            r = requests.get(f"{self._url}/api/states/{entity_id}", headers=self._headers, timeout=5)
             r.raise_for_status()
             return r.json()
-        except requests.RequestException as e:
+        except (requests.RequestException, ValueError) as e:
             print(f"[HomeAssistant] get_state({entity_id}) failed: {e}")
             return None
 
@@ -99,7 +101,7 @@ class HomeAssistantController:
             return False
         try:
             r = requests.post(
-                f"{HA_URL}/api/services/{domain}/{service}",
+                f"{self._url}/api/services/{domain}/{service}",
                 headers=self._headers,
                 json=data,
                 timeout=10,

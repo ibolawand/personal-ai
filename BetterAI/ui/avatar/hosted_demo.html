@@ -1,0 +1,82 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Aria hosted demo</title>
+<!-- Her page in hosted mode (host.mjs) inside a plain room: a floor, a desk and a shelf board, lit and shadowed by
+     the room. For checking her by eye: serve ui/avatar/ (python -m http.server) and open this page.
+     window.demo.place('desk' | 'shelf' | 'floor') puts her stage on one of them. -->
+<style> html, body { margin: 0; height: 100%; background: #171a29; overflow: hidden; } canvas { display: block; } </style>
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js", "three/addons/": "./vendor/addons/",
+               "@pixiv/three-vrm": "./vendor/three-vrm.module.js" } }
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(2, devicePixelRatio || 1));
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x171a29);
+const camera = new THREE.PerspectiveCamera(32, innerWidth / innerHeight, 0.1, 50);
+camera.position.set(0, 1.25, 4.2);
+camera.lookAt(0, 0.85, 0);
+
+scene.add(new THREE.HemisphereLight(0xfff1dc, 0x2a2440, 0.9));
+const lamp = new THREE.DirectionalLight(0xffd9a8, 2.2);
+lamp.position.set(-1.6, 3, 2.2);
+lamp.castShadow = true;
+lamp.shadow.mapSize.set(2048, 2048);
+lamp.shadow.camera.left = lamp.shadow.camera.bottom = -3;
+lamp.shadow.camera.right = lamp.shadow.camera.top = 3;
+lamp.shadow.bias = -0.0004;
+scene.add(lamp);
+
+function box(w, h, d, colour, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshToonMaterial({ color: colour }));
+  m.position.set(x, y, z);
+  m.castShadow = m.receiveShadow = true;
+  scene.add(m);
+  return m;
+}
+box(8, 0.05, 6, 0x3a3150, 0, -0.025, 0);                // floor
+box(2.4, 0.06, 1.0, 0x8a5a3c, 0, 0.72, 0.2);            // desk top
+box(2.2, 0.04, 0.35, 0x6d4a35, 0, 1.55, -0.6);          // shelf board
+for (let i = 0; i < 5; i++) box(0.07, 0.3 + (i % 2) * 0.06, 0.24, [0x4ade80, 0xe07a5f, 0x81b29a, 0xf2cc8f, 0x3d405b][i], 0.45 + i * 0.09, 1.72 + (i % 2) * 0.03, -0.6);
+
+const PLACES = { floor: [0.9, 0, 1.2], desk: [-0.3, 0.75, 0.25], shelf: [-0.4, 1.57, -0.6] };
+const stage = new THREE.Group();
+stage.scale.setScalar(0.42);                            // she is ~1.1 of her units tall: ~46 cm on the desk
+scene.add(stage);
+function place(name) { stage.position.fromArray(PLACES[name] || PLACES.desk); }
+place('desk');
+
+globalThis.ariaHost = { THREE, scene, camera, stage, base: './' };
+await import('./avatar.js');
+await window.aria.ready;
+window.aria.resume();
+window.demo = { place, stage, scene, camera };
+
+let last = performance.now();
+function loop(now) {
+  window.aria.step((now - last) / 1000);
+  last = now;
+  renderer.render(scene, camera);
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+});
+</script>
+</body>
+</html>

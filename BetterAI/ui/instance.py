@@ -2,14 +2,15 @@
 Single-instance control.
 
 The first Aria listens on a Unix socket. Launching Aria again (menu, autostart,
-or the Ctrl+Alt+Space hotkey running `aria.sh --toggle`) doesn't start a second copy,
+or the Super+Space hotkey running `aria.sh --toggle`) doesn't start a second copy,
 which would fight over the camera and mic. It sends a command to the running one instead:
 
     toggle  show/hide the text box (the hotkey)
     show    open the text box
     quit    shut Aria down
     capture open the quick capture box (Ctrl+Alt+N)
-    chat / review / event / followup / break   start that kind of conversation right now (to try it out)
+    ping    nothing; only checks that Aria is running (MyNotion's Start: she starts without the orb)
+    act:X   her avatar does X now (a dev check: `python -m ui.instance act:perch`; gestures, perch, sit:1, stand, hopDown)
 """
 
 import os
@@ -17,7 +18,7 @@ import socket
 import threading
 
 SOCKET_PATH = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"aria-{os.getuid()}.sock")
-COMMANDS = ("toggle", "show", "quit", "capture", "chat", "review", "event", "followup", "break")
+COMMANDS = ("toggle", "show", "quit", "capture", "ping")
 
 
 def send(command: str) -> bool:
@@ -48,7 +49,7 @@ def listen(on_command):
                 with conn:
                     conn.settimeout(1.0)
                     cmd = conn.recv(64).decode(errors="ignore").strip()
-                if cmd in COMMANDS:
+                if cmd in COMMANDS or (cmd.startswith("act:") and len(cmd) < 40):
                     on_command(cmd)
             except OSError:
                 break

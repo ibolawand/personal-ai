@@ -59,6 +59,15 @@ class ContextBuilder:
             time_context += " It's very late at night."
         return f"{time_context} {self._time_apart_str(self.memory.get_last_seen())}."
 
+    def relevant_memories_block(self, user_input: str, top_limit: int = 20, limit: int = 5) -> str:
+        """Extra saved facts relevant to `user_input` that weren't in the cached top-`top_limit` system prompt."""
+        finder = getattr(self.memory, "relevant_memories", None)
+        if not finder or not user_input:
+            return ""
+        top = self.memory.get_memories(top_limit)
+        extra = finder(user_input, limit=limit, exclude=top)
+        return "; ".join(extra) if extra else ""
+
     def _your_day(self, time_of_day):
         """Real things Aria can say when asked how she is, so she doesn't invent a life."""
         try:
@@ -71,9 +80,10 @@ class ContextBuilder:
             talk = "you and Lala have only talked a little today"
         else:
             talk = "you and Lala have talked quite a bit today"     # no count: it would change every turn
-        return (f"Your day: it's {time_of_day}, {talk}. You spend your time glowing on the desk, listening to the "
-                f"room and keeping Lala's notes, lists and calendar in order. Use this (not invented events) when "
-                f"asked how you are.")
+        # no "you keep their notes in order": told that, she claimed to have tidied notes and queued playlists
+        return (f"Your day: it's {time_of_day}, {talk}. Nothing happens for you between conversations, so when asked "
+                f"how you are or what you did, keep it light and true (it's been quiet), never invented events or "
+                f"things you did for Lala.")
 
     def greeting_prompt(self, known_user: str = None) -> str:
         now = datetime.now()

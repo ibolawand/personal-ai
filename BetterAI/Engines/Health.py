@@ -2,6 +2,7 @@
 "Are all your systems okay?" — a self-check of everything Aria depends on, with a fix for anything missing.
 Also printed to the log at startup. (The vision model was missing for weeks without anyone noticing.)
 """
+import os
 
 
 
@@ -47,10 +48,22 @@ class Health:
 
         def camera():
             v = a.vision
+            if not getattr(a, "camera_wanted", False):
+                return True, "switched off (Settings: Camera after school)"
+            allowed = getattr(a, "_camera_allowed", None)
+            if allowed and not allowed():
+                return True, "on after school (off now: lessons)"
             if getattr(v, "_camera_index", None) is None:
+                if getattr(v, "_running", False) and not getattr(v, "_camera_missing", True):
+                    return True, "opening the camera"
                 return False, "no camera found (set CAMERA_INDEX if you have one)"
             return True, f"camera {v._camera_index}" + (", someone is here" if v.is_present else "")
         out.append(_check("Camera", camera))
+
+        avatar_status = getattr(getattr(a, "ui", None), "avatar_status", None)      # only the overlay has one
+        if avatar_status:
+            out.append(_check("Avatar", lambda: (avatar_status.startswith(("ready", "showing", "switched off")),
+                                                 avatar_status)))
 
         def microphone():
             import sounddevice as sd
@@ -99,8 +112,10 @@ class Health:
             if not INDEX_FILE.exists():
                 return True, "document index not built yet (it builds in the background)"
             conn = sqlite3.connect(INDEX_FILE)
-            n = conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
-            conn.close()
+            try:
+                n = conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+            finally:
+                conn.close()
             return True, f"{n} documents indexed"
         out.append(_check("Files", files))
         return out

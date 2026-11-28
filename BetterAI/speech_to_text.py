@@ -36,8 +36,11 @@ HALLUCINATIONS = re.compile(
     r"^\W*(thanks? (you )?for watching|thank you( so much)?( for watching)?|please subscribe|subscribe|"
     r"like and subscribe|see you (in the )?next (time|video)|bye\W*|you|so|\.+|music|applause|"
     r"subtitles by.*|amara\.org.*|www\..*|alright, have a great (week|day))\W*$", re.I)
-LOW_CONFIDENCE = 0.45
-SILENCE_S = 1.2           # seconds of quiet that end what you said (a short pause mid-sentence is fine)
+LOW_CONFIDENCE = 0.40
+SILENCE_S = 1.2           # max seconds of quiet that end what you said (adaptive endpointing uses less for crisp turns)
+FAST_SILENCE_S = 0.68     # crisp utterances (0.5–2.5 s, no mid-sentence pause) end after this much silence
+SHORT_SPEECH_SILENCE_S = 0.85  # very brief burst (<0.5 s like "Hey…"): wait a touch longer in case they continue
+PAUSE_RESET_S = 0.35      # a pause this long followed by resumed speech means they're thinking mid-sentence
 SPEECH_ON = 0.5           # voice detector probability that counts as speech
 SPEECH_OFF = 0.3          # ...and below this it's a pause (in between: keeps the current state)
 SPEECH_START_BLOCKS = 2   # this many blocks in a row (~130 ms) before it counts as you starting to talk
@@ -45,6 +48,40 @@ PRE_ROLL_S = 0.35         # kept from before speech started, so the first word i
 VAD_WINDOW = 8192         # samples the detector looks at each block (0.5 s of context)
 MAX_COMPRESSION = 2.4     # a segment that repeats itself this much is a Whisper loop, not speech
 MIN_LOGPROB = -1.0        # a segment Whisper is this unsure about is dropped
+WAKE_MIN_VOICED_FRAMES = 3   # at least ~96 ms of speech in a wake clip (drops single-frame clicks)
+GPU_RETRY_S = 300.0       # after the GPU was lost or unavailable, try moving STT back to it after this many seconds
+GPU_OOM_COOLDOWN_S = 60.0 # after a GPU out-of-memory, use the CPU for this long before trying the GPU again
+GPU_MIN_FREE_MB = 1200    # free VRAM (MB) required before reloading Whisper medium back onto the GPU
+STT_COMPUTE_TYPE = os.environ.get("STT_COMPUTE_TYPE", "int8")
+STT_BEAM_SIZE = int(os.environ.get("STT_BEAM_SIZE", "2"))
+
+
+def adaptive_silence_s(speech_s: float, had_pause: bool, base_silence: float) -> float:
+    """How much silence ends an utterance: crisp commands finish in FAST_SILENCE_S, while long or hesitant
+    speech keeps up to `base_silence` so Lala isn't cut off mid-thought. Dictation (high base_silence) stays full."""
+    if base_silence > SILENCE_S + 0.05 or base_silence <= FAST_SILENCE_S:
+        return base_silence
+    if had_pause:
+        return base_silence
+    if speech_s < 0.5:
+        return min(base_silence, SHORT_SPEECH_SILENCE_S)
+    if speech_s <= 2.5:
+        return min(base_silence, FAST_SILENCE_S)
+    # smoothly scale from FAST_SILENCE_S at 2.5 s up to base_silence at 6.0 s
+    frac = min(1.0, (speech_s - 2.5) / 3.5)
+    return min(base_silence, FAST_SILENCE_S + frac * (base_silence - FAST_SILENCE_S))
+
+
+def _gpu_has_room(min_free_mb: int = GPU_MIN_FREE_MB) -> bool:
+    """Does the CUDA device have at least `min_free_mb` free right now? False if the card is gone or full."""
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return False
+        free_bytes, _ = torch.cuda.mem_get_info()
+        return free_bytes >= min_free_mb * 1024 * 1024
+    except Exception:
+        return False
 
 
 def _load_vad():
@@ -62,11 +99,20 @@ class STTEngine:
     def __init__(self, model_size="medium", device=None):
         print("[STT] Loading Whisper model...")
         self.model_size = model_size
-        self.model, self.device = self._load(model_size, device or os.environ.get("STT_DEVICE", "auto"))
+        requested = device or os.environ.get("STT_DEVICE", "auto")
+        self._want_gpu = requested in ("auto", "cuda")
+        self._clock = time.monotonic
+        self._gpu_retry_at = 0.0
+        self._gpu_oom_until = 0.0
+        self.model, self.device = self._load(model_size, requested)
+        if self._want_gpu and self.device == "cpu":
+            self._cpu_model = self.model
+            self._gpu_retry_at = self._clock() + GPU_RETRY_S
         print(f"[STT] Whisper {model_size} on the {self.device.upper()}")
         self.sample_rate = 16000
         self.silence_threshold = 0.01
         self.silence_duration = float(os.environ.get("STT_SILENCE_S", SILENCE_S))  # quiet that ends a sentence
+        self._last_silence_wait = self.silence_duration
         self.last_timing = {}        # {"transcribe": s} of the last listen(), for the speed log
         self.max_duration = 30.0     # max recording time
         self.on_level = None         # optional fn(volume: float) for UI meters
@@ -76,22 +122,69 @@ class STTEngine:
         self.last_language = None          # (language, probability) of the last speech
         self.vad = _load_vad()
 
+    def _now(self) -> float:
+        return getattr(self, "_clock", time.monotonic)()
+
+    def _maybe_restore_gpu(self):
+        """After STT fell back to CPU (card lost or full at startup), move back to the GPU once it fits again."""
+        if not getattr(self, "_want_gpu", False) or getattr(self, "device", "") != "cpu":
+            return
+        retry_at = getattr(self, "_gpu_retry_at", 0.0)
+        now = self._now()
+        if now < retry_at:
+            return
+        if not _gpu_has_room():
+            self._gpu_retry_at = now + GPU_RETRY_S
+            return
+        model, dev = self._load(getattr(self, "model_size", "medium"), "cuda")
+        if dev == "gpu":
+            self.model, self.device = model, "gpu"
+            self._gpu_retry_at = 0.0
+            self._gpu_oom_until = 0.0
+            print("[STT] graphics card is back, moved speech recognition back to the GPU")
+        else:
+            self._gpu_retry_at = now + GPU_RETRY_S
+
     def _on_any_device(self, work):
-        """work(model) on the GPU model; when the graphics card is full ("CUDA failed with error out of memory",
-        which used to shut Aria down), the same on a CPU copy: slower, but she still hears you."""
+        """work(model) on the GPU model; when the graphics card can't do it, the same on a CPU copy: slower, but she
+        still hears you. Two cases from real use, both used to shut Aria down: the card is full ("CUDA failed with
+        error out of memory", 2026-11-13), and the card went away under her, e.g. after the laptop slept
+        ("cudaErrorInvalidDevice", 2026-11-11). On a lost card she moves to the CPU and retries the GPU after
+        GPU_RETRY_S once free VRAM is back."""
+        self._maybe_restore_gpu()
+        now = self._now()
+        if (getattr(self, "device", "") != "cpu"
+                and now < getattr(self, "_gpu_oom_until", 0.0)
+                and getattr(self, "_cpu_model", None) is not None):
+            return work(self._cpu_model)
         try:
             return work(self.model)
         except RuntimeError as e:
-            if "out of memory" not in str(e).lower():
+            text = str(e).lower()
+            full, lost = "out of memory" in text, "cuda" in text and "out of memory" not in text
+            if not (full or lost) or getattr(self, "device", "") == "cpu":
                 raise
-            print("[STT] graphics card full, transcribing on the CPU this time")
+            print("[STT] graphics card full, transcribing on the CPU for now" if full
+                  else f"[STT] graphics card lost ({str(e)[:80]}), transcribing on the CPU until it's back")
             try:
                 from Engines import Diagnostics
-                Diagnostics.problem("stt_gpu_full")
+                Diagnostics.problem("stt_gpu_full" if full else "stt_gpu_lost", "" if full else str(e)[:120])
             except Exception:
                 pass
+            if full:
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                self._gpu_oom_until = now + GPU_OOM_COOLDOWN_S
             if getattr(self, "_cpu_model", None) is None:
                 self._cpu_model = WhisperModel(getattr(self, "model_size", "medium"), device="cpu", compute_type="int8")
+            if lost:
+                self.model, self.device = self._cpu_model, "cpu"
+                self._want_gpu = getattr(self, "_want_gpu", True)
+                self._gpu_retry_at = now + GPU_RETRY_S
             return work(self._cpu_model)
 
     @staticmethod
@@ -99,7 +192,12 @@ class STTEngine:
         if device in ("auto", "cuda"):
             try:
                 import torch  # noqa: F401  (loads the CUDA libraries faster-whisper needs: libcublas)
-                return WhisperModel(model_size, device="cuda", compute_type="int8_float16"), "gpu"
+                try:
+                    return WhisperModel(model_size, device="cuda", compute_type=STT_COMPUTE_TYPE), "gpu"
+                except Exception as first_err:
+                    if STT_COMPUTE_TYPE == "int8_float16" or "compute type" not in str(first_err).lower():
+                        raise
+                    return WhisperModel(model_size, device="cuda", compute_type="int8_float16"), "gpu"
             except Exception as e:
                 print(f"[STT] GPU not usable ({str(e)[:80]}), using the CPU")
         return WhisperModel(model_size, device="cpu", compute_type="int8"), "cpu"
@@ -115,25 +213,30 @@ class STTEngine:
         return float(out[-2:].max())         # the last two 32 ms frames = this block
 
     def has_voice(self, audio) -> bool:
-        """Is anyone speaking anywhere in this clip? Real "hey Aria"s score 0.98+, static, hum and clicks at most 0.36."""
+        """Is anyone speaking in this clip? Real "hey Aria"s have many voiced 32 ms frames (0.98+); static, hum and
+        single-frame clicks do not."""
         if self.vad is None:
             return True
         audio = np.asarray(audio, dtype=np.float32)
+        if audio.size == 0:
+            return False
         audio = np.concatenate([audio, np.zeros((-len(audio)) % 512, dtype=np.float32)])
-        return float(np.max(np.asarray(self.vad(audio)))) >= SPEECH_ON
+        probs = np.asarray(self.vad(audio)).ravel()
+        return bool(probs.size) and int(np.sum(probs >= SPEECH_ON)) >= WAKE_MIN_VOICED_FRAMES
 
     def _record(self, start_timeout=None, max_duration=None, stop=None):
-        """Records one utterance: from when speech starts until silence_duration without speech.
+        """Records one utterance: from when speech starts until adaptive silence without speech.
         Returns None if nobody starts speaking within start_timeout seconds, or `stop()` turns true before that."""
         print("[STT] Listening...")
         block = 1024
         rate = self.sample_rate
-        silence_limit = int(self.silence_duration * rate / block)
+        pause_reset_blocks = max(1, round(PAUSE_RESET_S * rate / block))
         start_limit = int(start_timeout * rate / block) if start_timeout else None
         max_blocks = int((max_duration or self.max_duration) * rate / block)
         pre_roll = max(1, int(PRE_ROLL_S * rate / block))
         recent = np.zeros(0, dtype=np.float32)     # rolling audio for the detector
         frames, waited, voiced, silent = [], 0, 0, 0
+        speech_blocks, had_pause = 0, False
         speaking = False
         levels = []                                 # loudness of the blocks that are speech
 
@@ -153,6 +256,7 @@ class STTEngine:
                     voiced = voiced + 1 if prob >= SPEECH_ON else 0
                     if voiced >= SPEECH_START_BLOCKS:
                         speaking = True
+                        speech_blocks = voiced
                         frames = frames[-(pre_roll + voiced):]
                         silent = 0
                         continue
@@ -164,15 +268,22 @@ class STTEngine:
 
                 if prob < SPEECH_OFF:
                     silent += 1
-                    if silent >= silence_limit:
+                    target_s = adaptive_silence_s(speech_blocks * block / rate, had_pause, self.silence_duration)
+                    if silent >= max(1, round(target_s * rate / block)):
                         break
                 elif prob >= SPEECH_ON:
+                    if silent >= pause_reset_blocks:
+                        had_pause = True
+                    speech_blocks += silent + 1
                     silent = 0
+                else:
+                    speech_blocks += 1
                 if len(frames) >= max_blocks:
                     break
 
         # how loud the speech was: someone right at the mic is much louder than a person across the room or a video
         self.last_level = float(np.median(levels)) if levels else 0.0
+        self._last_silence_wait = silent * block / rate
         return np.concatenate(frames)
 
     def _prompt(self) -> str:
@@ -197,9 +308,10 @@ class STTEngine:
         prompt = self._prompt()
         hint_words = set(self._words(prompt.split("Words:", 1)[-1]))
         segments = self._on_any_device(lambda model: list(model.transcribe(
-            audio, language="en", vad_filter=True, vad_parameters={"min_silence_duration_ms": 500},
+            audio, language="en", beam_size=STT_BEAM_SIZE, vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 500},
             initial_prompt=prompt, condition_on_previous_text=False)[0]))
-        kept, probs = [], []
+        kept, weighted_lp, total_w = [], 0.0, 0
         for seg in segments:
             if self._reads_back(seg.text, hint_words):
                 continue                          # the word hint read back, nobody said it
@@ -210,17 +322,20 @@ class STTEngine:
             if any(seg.text.strip().lower() == k.strip().lower() for k in kept):
                 continue                          # the same sentence again
             kept.append(seg.text)
-            probs.append(math.exp(seg.avg_logprob))
+            w = max(1, len(self._words(seg.text)))
+            weighted_lp += seg.avg_logprob * w
+            total_w += w
         text = " ".join(t.strip() for t in kept).strip()
         if not text or HALLUCINATIONS.match(text):
             return "", 0.0
-        return text, min(probs) if probs else 0.0
+        return text, math.exp(weighted_lp / total_w) if total_w else 0.0
 
     def transcribe_short(self, audio) -> str:
         """A 2-3 s clip (the wake word check): no noise filter or confidence cut-offs, which can drop a short
         "hey Aria" entirely. Only the known phantom phrases are removed."""
         segments = self._on_any_device(lambda model: list(model.transcribe(
-            audio, language="en", vad_filter=False, initial_prompt="Hey Aria.", condition_on_previous_text=False)[0]))
+            audio, language="en", beam_size=1, vad_filter=False,
+            initial_prompt="Hey Aria.", condition_on_previous_text=False)[0]))
         text = " ".join(seg.text.strip() for seg in segments).strip()
         return "" if HALLUCINATIONS.match(text) else text
 
@@ -233,12 +348,15 @@ class STTEngine:
         text, self.last_confidence = self.transcribe(audio)
         self.last_language = None
         if text:
-            try:                            # which language it really was (the transcript is forced to English)
-                lang, prob, _ = self._on_any_device(lambda model: model.detect_language(audio))
-                self.last_language = (lang, float(prob))
-            except Exception:
-                pass
-        self.last_timing = {"transcribe": time.time() - t, "silence_wait": self.silence_duration,
+            from Engines.Addressee import NAME_RE
+            if not NAME_RE.search(text):    # addressed by name: Addressee skips the language check anyway
+                try:                        # which language it really was (the transcript is forced to English)
+                    lang, prob, _ = self._on_any_device(lambda model: model.detect_language(audio))
+                    self.last_language = (lang, float(prob))
+                except Exception:
+                    pass
+        self.last_timing = {"transcribe": time.time() - t,
+                            "silence_wait": getattr(self, "_last_silence_wait", self.silence_duration),
                             "audio_s": len(audio) / self.sample_rate}
         print(f"[STT] Heard: {text!r} (confidence {self.last_confidence:.2f})")
         return text or None

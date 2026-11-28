@@ -42,6 +42,22 @@ def daily_title(day: dt.date = None) -> str:
 MYNOTION_BIN = os.environ.get("MYNOTION_BIN") or str(
     Path(__file__).resolve().parents[3] / "MyNotion" / "note" / "out" / "MyNotion-linux-x64" / "MyNotion")
 MAX_READ_CHARS = 2500
+# "this note", "the open note", "it": the note open in MyNotion right now (MyNotion keeps it in app_state)
+THIS_RE = re.compile(r"^\s*(?:(?:this|that|the current|the open|my open|current|open|the)\s*(?:note|page|one)?|it|here)\s*$",
+                     re.I)
+EDIT_SETTLE_S = 1.2     # before Aria reads the open note: MyNotion saves what was just typed (600 ms after the last key)
+LOCK_FOR_S = 180        # MyNotion ignores a lock older than this (Aria crashed while editing)
+APP_STATE_SQL = ("CREATE TABLE IF NOT EXISTS app_state (key TEXT PRIMARY KEY, value TEXT, "
+                 "updated_at DATETIME DEFAULT CURRENT_TIMESTAMP)")
+
+
+def mynotion_running() -> bool:
+    """Is the MyNotion app open? (Its "open note" is only true while it is.)"""
+    try:
+        return subprocess.run(["pgrep", "-x", "MyNotion"], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=3).returncode == 0
+    except Exception:                       # no pgrep, a timeout, or the tests' stand-in for starting programs
+        return False
 
 WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august",
@@ -191,6 +207,11 @@ def _with_year(day, month, year, today):
     d = _safe_date(today.year, month, day)
     if d and d < today - dt.timedelta(days=1):       # "12.1." in December means next year
         d = _safe_date(today.year + 1, month, day)
+        if not d and month == 2 and day == 29:       # 29 Feb jumps to the next leap year
+            for offset in range(2, 9):
+                d = _safe_date(today.year + offset, 2, 29)
+                if d:
+                    break
     return d
 
 
@@ -311,7 +332,24 @@ class NotionEngine:
             return [dict(r) for r in c.execute(
                 "SELECT * FROM notes WHERE userID = ? ORDER BY updated_at DESC", (self.user_id,))]
 
+    def notebooks(self) -> list:
+        """This user's top-level folders as {"id", "name"}, by name."""
+        with self._conn() as c:
+            rows = c.execute("SELECT id, name FROM FOLDERS WHERE userID = ? AND (parentID IS NULL OR parentID = 0)",
+                             (self.user_id,)).fetchall()
+        return sorted(({"id": r["id"], "name": r["name"]} for r in rows), key=lambda f: (f["name"] or "").lower())
+
+    def notebook_notes(self, folder_id: int) -> list:
+        """The notes in a folder or its direct subfolders, newest first. [] for an unknown folder."""
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM notes WHERE userID = ? AND (folderID = ? OR folderID IN "
+                "(SELECT id FROM FOLDERS WHERE parentID = ?)) ORDER BY updated_at DESC",
+                (self.user_id, folder_id, folder_id))]
+
     def _find_note(self, title: str):
+        if title and THIS_RE.match(title):
+            return self.open_note()
         best, score = None, 0
         for n in self._notes():
             s = _match_score(title, n["title"])
@@ -329,6 +367,65 @@ class NotionEngine:
         with self._conn() as c:
             c.execute("UPDATE notes SET content = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                       (content_html, note_id))
+
+    # ── the note open in MyNotion, and editing it safely ──
+
+    @staticmethod
+    def is_this(title) -> bool:
+        return not (title or "").strip() or bool(THIS_RE.match(title))
+
+    def title_score(self, query, title) -> float:
+        return _match_score(query, title)
+
+    def _state(self, key):
+        with self._conn() as c:
+            c.execute(APP_STATE_SQL)
+            row = c.execute("SELECT value FROM app_state WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    def _set_state(self, key, value):
+        with self._conn() as c:
+            c.execute(APP_STATE_SQL)
+            c.execute("INSERT INTO app_state (key, value, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP) "
+                      "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                      (key, value))
+
+    def set_launcher(self, path: str):
+        """Where aria.sh is, so MyNotion's Aria panel can start her when she isn't running."""
+        self._set_state("aria_launcher", path)
+
+    def open_note(self):
+        """The note open in MyNotion right now (None if none is, or MyNotion isn't running)."""
+        value = self._state("open_note")
+        if not value or not str(value).isdigit() or not mynotion_running():
+            return None
+        n = self._note_by_id(int(value))
+        return n if n and n["userID"] in (self.user_id, 0) else None
+
+    def resolve_note(self, title):
+        """The note meant by a title, or by "this note" / nothing at all (the one open in MyNotion)."""
+        return self.open_note() if self.is_this(title) else self._find_note(title)
+
+    @contextmanager
+    def editing(self, note_id: int):
+        """While Aria reworks a note, MyNotion shows "Aria is editing…" and doesn't let you type in it."""
+        self._set_state("aria_editing", str(note_id))
+        try:
+            if str(self._state("open_note")) == str(note_id) and mynotion_running():
+                time.sleep(EDIT_SETTLE_S)          # what was just typed reaches the database first
+            yield
+        finally:
+            try:
+                self._set_state("aria_editing", None)
+            except sqlite3.Error as e:
+                print(f"[MyNotion] couldn't clear the editing lock: {e}")
+
+    def replace_content(self, note_id: int, old_html: str, new_html: str) -> bool:
+        """Save the new version only if the note still is what Aria read (else someone changed it meanwhile)."""
+        with self._conn() as c:
+            cur = c.execute("UPDATE notes SET content = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND "
+                            "COALESCE(content, '') = ?", (new_html, note_id, old_html or ""))
+            return cur.rowcount == 1
 
     # ── notes: tools ──
 
@@ -351,6 +448,12 @@ class NotionEngine:
                 content = content[:-len("<p></p>")]
             self._set_content(n["id"], content + text_to_html(text))
             return "Added to today's note."
+        if title and THIS_RE.match(title):
+            n = self.open_note()
+            if not n:
+                return "Which note? I can't see one open in MyNotion — say its name."
+            self._set_content(n["id"], (n["content"] or "") + text_to_html(text))
+            return f"Added to '{n['title']}'."
         if title:
             existing = self._find_note(title)
             if existing and _match_score(title, existing["title"]) >= 80:
@@ -823,7 +926,10 @@ class NotionEngine:
                 every = "every " if _repeat_value(repeat or "weekly") == "weekly" else ""
                 names = " and ".join(d.capitalize() for d in days)
                 at = f" at {fmt_hour(parse_time(time))}" if time and parse_time(time) is not None else ""
-                return f"Added '{title}' {every}{names}{at}. I'll remind you {EVENT_REMINDER_MIN} minutes before each one."
+                tail = f" I'll remind you {EVENT_REMINDER_MIN} minutes before each one." if at else ""
+                clashes = [m.group(0) for r in results for m in [re.search(r"Heads up:.*", r)] if m]
+                clash_note = (" " + " ".join(dict.fromkeys(clashes))) if clashes else ""
+                return f"Added '{title}' {every}{names}{at}.{tail}{clash_note}"
             return " ".join(results)
         day = parse_day(date)
         if not day:
@@ -877,6 +983,8 @@ class NotionEngine:
         return scored[0][1] if scored and scored[0][0] >= 30 else None
 
     def move_event(self, title: str, new_date: str = "", new_time: str = "", date: str = ""):
+        if not (new_date or "").strip() and not (new_time or "").strip():
+            return "When should I move it to?"
         e = self._find_event(title, date)
         if not e:
             return f"I couldn't find an upcoming event matching '{title}'."
@@ -918,11 +1026,43 @@ class NotionEngine:
         n = self._find_note(title)
         return bool(n) and _match_score(title, n["title"]) >= 80
 
-    def open_mynotion(self, what: str = ""):
-        """Start MyNotion (or bring it forward) on the calendar, a note, or its home page."""
+    BOOK_HINT_RE = re.compile(r"\b(book|books|notebook|notebooks|folder|buch|heft|ordner)\b", re.I)
+
+    @classmethod
+    def _clean_book_query(cls, title: str) -> str:
+        cleaned = cls.BOOK_HINT_RE.sub("", title or "")
+        cleaned = re.sub(r"^\s*(?:my|the|mein\w*|dein\w*)\s+", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" '\"")
+        return cleaned or (title or "").strip()
+
+    def _find_notebook(self, title: str):
+        query = self._clean_book_query(title)
+        if not query:
+            return None
+        best, score = None, 0
+        for nb in self.notebooks():
+            s = _match_score(query, nb["name"])
+            if s > score:
+                best, score = nb, s
+        return best if score >= 75 else None
+
+    def has_notebook(self, title: str) -> bool:
+        """Confident root-notebook match (used by fast-path 'open Biology')."""
+        return bool(self._find_notebook(title))
+
+    def launch_mynotion(self, target: str = "home") -> bool:
+        """Start MyNotion or focus its running window on `target`. Returns False if unbuilt."""
         if not os.path.exists(MYNOTION_BIN):
-            return "MyNotion isn't built yet — run build_app.sh in the MyNotion folder."
+            return False
+        subprocess.Popen([MYNOTION_BIN, f"--open={target}"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+
+    def open_mynotion(self, what: str = "", on_room=None):
+        """Start MyNotion (or bring it forward) on the calendar, a notebook, a note, or its home page."""
         w = _norm(what)
+        on_room = on_room if on_room is not None else getattr(self, "on_room", None)
+        nb = None
         if w in ("", "mynotion", "my notion", "notion", "notes", "home", "app"):
             target, said = "home", "MyNotion"
         elif any(k in w for k in ("calendar", "schedule", "agenda", "week", "events")):
@@ -931,13 +1071,25 @@ class NotionEngine:
             n = self._daily_note()                     # made from the template if it isn't there yet
             target, said = f"note:{n['id']}", "today's note"
         else:
+            nb = self._find_notebook(what)
             n = self._find_note(what)
-            if not n:
-                return f"I couldn't find a note called '{what}'. " + self._titles_hint()
-            target, said = f"note:{n['id']}", f"'{n['title']}'"
-        # a running MyNotion receives this and focuses itself; the new process exits right away
-        subprocess.Popen([MYNOTION_BIN, f"--open={target}"], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+            want_book = bool(self.BOOK_HINT_RE.search(what or ""))
+            nb_score = _match_score(self._clean_book_query(what), nb["name"]) if nb else 0
+            n_score = _match_score(what, n["title"]) if n else 0
+            if nb and (want_book or not n or nb_score > n_score or (nb_score >= 95 and n_score < 95)):
+                target, said = f"book:{nb['id']}", f"'{nb['name']}' notebook"
+                if callable(on_room):
+                    try:
+                        if on_room({"type": "open_book", "folder_id": nb["id"]}):
+                            return f"Opening {said} in MyNotion."
+                    except Exception:
+                        pass
+            elif n:
+                target, said = f"note:{n['id']}", f"'{n['title']}'"
+            else:
+                return f"I couldn't find a note or notebook called '{what}'. " + self._titles_hint()
+        if not self.launch_mynotion(target):
+            return "MyNotion isn't built yet — run build_app.sh in the MyNotion folder."
         return "Opening MyNotion." if target == "home" else f"Opening {said} in MyNotion."
 
     # ── older versions from MyNotion's daily backups ──
@@ -990,7 +1142,10 @@ class NotionEngine:
         """Tool: bring back an older version of a note (or a deleted note) from MyNotion's daily backups."""
         if not self._backups():
             return "There are no backups yet (MyNotion makes one a day when it's open)."
-        before = parse_day(day or "yesterday") or dt.date.today() - dt.timedelta(days=1)
+        from Engines.Recall import past_day
+        before = past_day(day or "yesterday")
+        if not before:
+            return f"I couldn't understand the day '{day}'. Say e.g. 'yesterday', 'monday' or '5 november'."
         if before > dt.date.today():
             before = dt.date.today()
         current = self._find_note(title)

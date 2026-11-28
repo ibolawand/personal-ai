@@ -125,7 +125,7 @@ class FocusMode:
         return done
 
     def _desk_off(self):
-        if self.arduino:
+        if self.arduino and getattr(self.arduino, "is_connected", True):
             self.arduino.set_effect("solid")
             self.arduino.set_rgb(*NORMAL_RGB)
             self.arduino.set_brightness(NORMAL_BRIGHTNESS)
@@ -334,7 +334,8 @@ class FocusMode:
         threading.Thread(target=loop, daemon=True).start()
 
     def check_distraction(self):
-        if not (self.active and self.activity and self.on_nudge):
+        block = self._block()
+        if not (block and self.activity and self.on_nudge):
             return None
         app, mins = self.activity.current()
         rnd = self.state.get("round", 1)
@@ -345,8 +346,7 @@ class FocusMode:
             app = "the video"
         self.state["nudged_round"] = rnd
         self._save()
-        block = self._block()
-        left = max(1, round((block["due"] - time.time()) / 60)) if block else 0
+        left = max(1, round((block["due"] - time.time()) / 60))
         text = f"Psst, it's still focus time — {app} can wait {left} more minutes."
         self.on_nudge(text)
         return text
