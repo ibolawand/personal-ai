@@ -360,6 +360,7 @@ export function tailPose(tailState, input = {}, dt = 1 / 60, out = createTailOut
     gesture = '',
     gestureW = 0,
     gestureSide = 1,
+    hoverPerk = 0,
   } = input;
 
   // Track mood onset time so `surprised` does a quick stiff raise then relaxes smoothly.
@@ -404,6 +405,13 @@ export function tailPose(tailState, input = {}, dt = 1 / 60, out = createTailOut
     baseWag += (0.19 * Math.sin(t * 3.1) + 0.10 * beat * Math.sin(t * 5.2)) * speakW;
     midWag  += 0.22 * Math.sin(t * 3.1 - 0.6) * speakW;
     tipWag  += (0.26 * Math.sin(t * 3.1 - 1.2) + 0.08 * beat * Math.cos(t * 4.4)) * speakW;
+  }
+
+  const hPerk = !asleep && held <= 0.01 ? clamp(hoverPerk, 0, 1) : 0;
+  if (hPerk > 0.01) {
+    basePitch += 0.08 * hPerk;
+    tipPitch  += 0.18 * hPerk;
+    tipWag    += 0.16 * hPerk * Math.sin(t * 4.2);
   }
 
   // 2b. Gesture-synced fox-tail choreography (gives showcase idles & wave genuine fox-girl personality).

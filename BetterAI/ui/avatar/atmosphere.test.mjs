@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lightingForHour, blendDesktopLight, shadowState, cozyFloorPropState, tuftMoodBias, SHADING, shadingKind, makeAnimeMatcapData } from './atmosphere.mjs';
+import { lightingForHour, blendDesktopLight, shadowState, cozyFloorPropState, tuftMoodBias, createTuftTwitch, tuftTwitchStep, SHADING, shadingKind, makeAnimeMatcapData } from './atmosphere.mjs';
 
 test('time-of-day lighting shifts smoothly across 24 hours and boosts rim highlight at night', () => {
   const noon = lightingForHour(12.5);
@@ -91,4 +91,29 @@ test('blendDesktopLight adapts brightness and rim to dark editors vs bright page
   const rimR = (darkIde.rimColor >> 16) & 255;
   const rimB = darkIde.rimColor & 255;
   assert.ok(rimB > rimR);
+});
+
+test('tuftTwitchStep perks reactively on voice/window/cursor cues and flicks aperiodically while awake', () => {
+  const st = createTuftTwitch(0.41);
+  // Reactive voice start triggers an asymmetric double-flick and respects refractory cooldown
+  tuftTwitchStep(st, { t: 1.0, voiceStarted: true });
+  tuftTwitchStep(st, { t: 1.07 });
+  assert.ok(st.lift > 0.22 && Math.abs(st.tiltX) > 0.02, `voice perk lifts & tilts tufts (${st.lift}, ${st.tiltX})`);
+  tuftTwitchStep(st, { t: 1.21 });
+  assert.ok(st.lift > 0.12, 'voice start schedules a dainty second flick');
+  const activeBefore = st.activeAt;
+  tuftTwitchStep(st, { t: 1.50, newWindow: true });
+  assert.equal(st.activeAt, activeBefore, 'cooldown prevents back-to-back twitch spam');
+
+  // Spontaneous idle flicks fire across 25 s awake and zero immediately when asleep
+  const idleSt = createTuftTwitch(0.62);
+  let sawSpontaneous = false;
+  for (let t = 0; t < 25; t += 0.05) {
+    tuftTwitchStep(idleSt, { t });
+    if (idleSt.lift > 0.12) sawSpontaneous = true;
+  }
+  assert.ok(sawSpontaneous, 'awake idle produces occasional spontaneous ear-tuft flicks');
+  tuftTwitchStep(idleSt, { t: idleSt.activeAt + 0.07, asleep: true });
+  assert.equal(idleSt.lift, 0);
+  assert.equal(idleSt.tiltX, 0);
 });

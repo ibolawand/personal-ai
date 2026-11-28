@@ -177,6 +177,84 @@ export function fingerLife(t, side, out = new Array(12)) {
   return out;
 }
 
+/** Tactile finger micro-animations layered onto `fingerLife` without moving the wrist (preserving 100% ledge/knee IK
+ *  contact): left-hand thumb-against-index rubbing while thinking (`HANDS.fiddle`), gentle on-beat finger taps on her
+ *  resting right hand when music plays, and rare aperiodic sequential finger ripples or index taps while perched or
+ *  floor-seated. All surface taps use non-positive curl deltas (slight lift -> rest) so fingers never press into mesh.
+ *  Writes into `out = { joints: Array(12), thumb: 0 }` (zero allocations). */
+export function fingerMicroLife(t, side, { perched = false, sitting = false, thinking = false, busy = false,
+                                           ambientBeat = 0, beatPhase = 0, asleep = false } = {}, out = null) {
+  const dst = out || { joints: new Array(12).fill(0), thumb: 0 };
+  if (!dst.joints) dst.joints = new Array(12);
+  for (let k = 0; k < 12; k++) dst.joints[k] = 0;
+  dst.thumb = 0;
+  if (asleep || busy) return dst;
+
+  // 1. Thinking: her free left hand gently rubs thumb & index together in irregular bouts (pausing between bouts).
+  if (thinking && side === 'left' && !perched && !sitting) {
+    const period = 4.4, slot = Math.floor(t / period), local = t - slot * period;
+    const onset = 0.45 + 1.15 * hash(slot * 3.7 + 1.3), dur = 1.65;
+    const age = local - onset;
+    if (age > 0 && age < dur) {
+      const env = smooth(age / 0.28) * smooth((dur - age) / 0.36);
+      const rub = Math.sin(2 * Math.PI * 2.1 * age) * env;
+      dst.thumb = 0.16 * rub;
+      dst.joints[1] = -0.12 * rub;
+      dst.joints[2] = -0.16 * rub;
+      dst.joints[4] = -0.05 * Math.sin(2 * Math.PI * 2.1 * age - 0.55) * env;
+    }
+    return dst;
+  }
+
+  // 2. Perched on a ledge or seated on the floor: subtle fingertip taps while palms stay 100% anchored.
+  if (perched || sitting) {
+    const beatW = Math.max(0, Math.min(1, +ambientBeat || 0));
+    if (beatW > 0.15) {
+      if (side === 'right') {
+        const p = (((+beatPhase || 0) % 1) + 1) % 1;
+        const liftIdx = p > 0.50 && p < 0.96 ? Math.sin(Math.PI * smooth((p - 0.50) / 0.46)) : 0;
+        const liftMid = p > 0.56 && p < 0.99 ? Math.sin(Math.PI * smooth((p - 0.56) / 0.43)) : 0;
+        dst.joints[0] -= 0.14 * beatW * liftIdx;
+        dst.joints[1] -= 0.20 * beatW * liftIdx;
+        dst.joints[2] -= 0.12 * beatW * liftIdx;
+        dst.joints[3] -= 0.09 * beatW * liftMid;
+        dst.joints[4] -= 0.13 * beatW * liftMid;
+      }
+      return dst;
+    }
+    const period = 8.6, slot = Math.floor(t / period), local = t - slot * period;
+    const activeSide = hash(slot * 5.3 + 2.1) < 0.58 ? 'right' : 'left';
+    if (side !== activeSide) return dst;
+    const onset = 1.3 + 4.5 * hash(slot * 7.1 + (side === 'right' ? 0.7 : 3.9));
+    const age = local - onset;
+    if (age <= 0 || age >= 0.95) return dst;
+    if (hash(slot * 11.3 + 0.4) < 0.52) {
+      // Little -> ring -> middle -> index cascading finger ripple
+      for (let f = 0; f < 4; f++) {
+        const lag = (3 - f) * 0.095, width = 0.34, u = (age - lag) / width;
+        if (u > 0 && u < 1) {
+          const lift = Math.sin(Math.PI * smooth(u));
+          dst.joints[f * 3] -= 0.16 * lift;
+          dst.joints[f * 3 + 1] -= 0.22 * lift;
+          dst.joints[f * 3 + 2] -= 0.12 * lift;
+        }
+      }
+    } else {
+      // Soft two-beat index finger tap
+      for (const tapStart of [0, 0.31]) {
+        const u = (age - tapStart) / 0.25;
+        if (u > 0 && u < 1) {
+          const lift = Math.sin(Math.PI * smooth(u));
+          dst.joints[0] -= 0.15 * lift;
+          dst.joints[1] -= 0.21 * lift;
+          dst.joints[2] -= 0.12 * lift;
+        }
+      }
+    }
+  }
+  return dst;
+}
+
 // ── her hands ──
 // A hand is { curl: [index, middle, ring, little], spread, thumb }: each finger's curl as a share of the relaxed
 // curl (0 straight, 1 hanging relaxed, about 3 a fist), how far the fingers fan out (0 together … 1 wide), and the
@@ -3482,6 +3560,35 @@ export function typingAttention(since, open = true) {
   const aside = smooth((since - TYPING.asideFrom) / 0.5) * (1 - smooth((since - TYPING.asideTo + 0.6) / 0.6));
   // she leans in while you type and sits back slowly after: her chest lets go over most of a second
   return { down, aside, lean: 1 - smooth((since - TYPING.watch) / 0.9) };
+}
+
+/** Subtle reading micro-details while the text box is open: multi-line eye scan wrap after `typingEyeStep` hits its
+ *  first-line cap (`keys > 18`), tiny reading head cadence while keys arrive, and an inquisitive head tilt + brow lift
+ *  during a mid-sentence pause (`1.7..5.2 s`) before she glances aside at `6 s`. Zero allocations when `out` is passed. */
+export function typingMicro(since, open = true, side = 1, keys = 0, t = 0, out = null) {
+  const dst = out || { headPitch: 0, headTilt: 0, headYaw: 0, browUp: 0, browTilt: 0, smile: 0, scanX: 0 };
+  dst.headPitch = dst.headTilt = dst.headYaw = dst.browUp = dst.browTilt = dst.smile = dst.scanX = 0;
+  if (!open || since == null || since < 0) return dst;
+  const s = side >= 0 ? 1 : -1;
+  if (since < 1.5) {
+    const activeW = 1 - smooth((since - 0.9) / 0.6);
+    dst.headPitch = activeW * (0.016 + 0.006 * (0.5 + 0.5 * Math.sin(t * 4.2)));
+    dst.browUp = 0.06 * activeW;
+    if (keys > 18 && since < 0.6) {
+      const wrap = 1 - (((keys - 18) % 24) / 24);
+      dst.scanX = -0.16 * wrap * smooth((keys - 18) / 6) * (1 - smooth(since / 0.6));
+    }
+  }
+  if (since >= 1.7 && since <= 5.2) {
+    const pauseW = smooth((since - 1.7) / 0.55) * (1 - smooth((since - 4.4) / 0.8));
+    dst.headPitch += -0.022 * pauseW;
+    dst.headTilt = 0.068 * s * pauseW;
+    dst.headYaw = 0.025 * s * pauseW;
+    dst.browUp = Math.max(dst.browUp, 0.13 * pauseW);
+    dst.browTilt = 0.09 * s * pauseW;
+    dst.smile = 0.08 * pauseW;
+  }
+  return dst;
 }
 
 // ── trying to catch the mouse pointer ──

@@ -183,4 +183,10 @@ test('gesture-synced fox-tail personality lifts & swishes on tailGlance and curl
   const stClasp = createTailState();
   const clasp = step(stClasp, { gesture: 'cozyClasp', gestureW: 1, gestureSide: 1 }, 1.0);
   assert.ok(clasp.joints[2][2] > 0.10, 'cozyClasp curls softly beside her hip');
+
+  // Cursor hover micro-perk lifts tail tip smoothly while yielding when asleep
+  const stHover = createTailState(), stBase = createTailState();
+  const hov = step(stHover, { hoverPerk: 0.85 }, 0.45);
+  const base = step(stBase, { hoverPerk: 0 }, 0.45);
+  assert.ok(hov.joints[5][0] > base.joints[5][0] + 0.08, 'hoverPerk curls tail tip up inquisitively');
 });

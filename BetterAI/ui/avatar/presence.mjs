@@ -1350,3 +1350,113 @@ export function microExpressionStep(state, ctx = {}, dt = 1 / 60, rand = null) {
   state.prevState = curState;
   return state;
 }
+
+const microHash = n => { const v = Math.sin(n * 91.345 + 47.853) * 43758.5453; return v - Math.floor(v); };
+
+/** Gentle proximity micro-awareness when the mouse pointer calmly enters near Aria after being away (`> 1.8 s`):
+ *  produces a warm 0.80 s curious head tilt, tiny chest/head lift, and soft brow/smile perk (7 s cooldown).
+ *  Passing `xUnits === undefined` advances envelope decay inside the render loop without clearing pointer history. */
+export function hoverNoticeStep(prev, xUnits, yUnits, t, _dt = 1 / 60, headX = 0, headY = 0.82) {
+  const s = prev || {   // updated in place: it runs every frame
+    away: true, awaySince: -10, start: -99, until: -99, cooldownUntil: -99, dir: 1,
+    weight: 0, headPitch: 0, headTilt: 0, chestPitch: 0, browUp: 0, eyeWide: 0, smile: 0, justTriggered: false,
+  };
+  let justTriggered = false;
+  if (xUnits === undefined && yUnits === undefined) {
+    // Render-tick decay only; preserve s.away / s.awaySince
+  } else if (Number.isFinite(xUnits) && Number.isFinite(yUnits)) {
+    const d = Math.hypot(xUnits - headX, (yUnits - (headY - 0.12)) * 0.65);
+    if (d > 0.42) {
+      if (!s.away) { s.away = true; s.awaySince = t; }
+    } else if (d <= 0.25) {
+      if (s.away && (t - s.awaySince >= 1.8) && t >= s.cooldownUntil) {
+        s.start = t;
+        s.until = t + 0.80;
+        s.cooldownUntil = t + 7.0;
+        s.dir = xUnits >= headX ? 1 : -1;
+        justTriggered = true;
+      }
+      s.away = false;
+    }
+  } else if (!s.away) {
+    s.away = true;
+    s.awaySince = t;
+  }
+  const rem = Math.max(0, s.until - t);
+  if (rem > 0) {
+    const age = Math.max(0, t - s.start);
+    const w = smooth(age / 0.16) * smooth(rem / 0.48);
+    s.weight = w;
+    s.chestPitch = -0.016 * w;
+    s.headPitch = -0.022 * w;
+    s.headTilt = -s.dir * 0.050 * w;
+    s.browUp = 0.14 * w;
+    s.eyeWide = 0.08 * w;
+    s.smile = 0.12 * w;
+  } else {
+    s.weight = s.chestPitch = s.headPitch = s.headTilt = s.browUp = s.eyeWide = s.smile = 0;
+  }
+  s.justTriggered = justTriggered;
+  return s;
+}
+
+/** Subtle deeper breath & staggered clavicle release every ~21 s during quiet idle company (`idleFor >= 10 s`).
+ *  Writes additive upper-body angles only (zero arm/hand offsets so floor-sit and perched IK stay 100% locked). */
+export function quietMicroBreath(t, idleFor = 0, { asleep = false, busy = false, tired = 0 } = {}, out = null) {
+  const dst = out || {
+    bones: { spine: [0, 0, 0], chest: [0, 0, 0], neck: [0, 0, 0], head: [0, 0, 0], leftShoulder: [0, 0, 0], rightShoulder: [0, 0, 0] },
+    relaxed: 0, mouthPress: 0, weight: 0,
+  };
+  for (const k in dst.bones) { const b = dst.bones[k]; b[0] = b[1] = b[2] = 0; }
+  dst.relaxed = 0; dst.mouthPress = 0; dst.weight = 0;
+  if (asleep || busy || idleFor < 10) return dst;
+  const period = 21.0, slot = Math.floor(t / period), local = t - slot * period;
+  const onset = 3.5 + 11.0 * microHash(slot * 4.3 + 2.7);
+  const age = local - onset;
+  if (age <= 0 || age >= 3.1) return dst;
+  const gate = smooth((idleFor - 10) / 4.0) * (1 + 0.25 * Math.max(0, Math.min(1, +tired || 0)));
+  const inhAt = late => {
+    const a = age - late;
+    return a > 0 && a < 1.15 ? Math.sin(Math.PI * smooth(a / 1.15)) : 0;
+  };
+  const exhAt = late => {
+    const a = age - late;
+    return a > 0.95 && a < 3.1 ? smooth((a - 0.95) / 0.65) * (1 - smooth((a - 1.85) / 1.25)) : 0;
+  };
+  const inh = inhAt(0), exh = exhAt(0);
+  const inhL = inhAt(0.07), exhL = exhAt(0.07);
+  const inhR = inhAt(0.14), exhR = exhAt(0.14);
+  const inhH = inhAt(0.15), exhH = exhAt(0.15);
+  const side = microHash(slot * 6.1 + 0.9) < 0.5 ? -1 : 1;
+  dst.bones.spine[0] = (-0.010 * inh + 0.009 * exh) * gate;
+  dst.bones.chest[0] = (-0.024 * inh + 0.018 * exh) * gate;
+  dst.bones.leftShoulder[2] = (0.022 * inhL - 0.024 * exhL) * gate;
+  dst.bones.rightShoulder[2] = (-0.020 * inhR + 0.022 * exhR) * gate;
+  dst.bones.neck[0] = (-0.008 * inhH + 0.010 * exhH) * gate;
+  dst.bones.head[0] = (-0.014 * inhH + 0.018 * exhH) * gate;
+  dst.bones.head[2] = 0.016 * side * exhH * gate;
+  dst.relaxed = 0.14 * exh * gate;
+  dst.mouthPress = 0.06 * inh * gate;
+  dst.weight = Math.max(inh, exh) * gate;
+  return dst;
+}
+
+/** Live attentive micro-tracking while you are actively speaking (`listenState.talking === true`), before the
+ *  post-utterance pause nod (`listenNod`) fires. Zero when silent or not listening. */
+export function listenContour(listenState, level = 0, t = 0, out = null) {
+  const dst = out || { headPitch: 0, headTilt: 0, browUp: 0, eyeWide: 0, weight: 0 };
+  if (!listenState?.talking) {
+    dst.headPitch = dst.headTilt = dst.browUp = dst.eyeWide = dst.weight = 0;
+    return dst;
+  }
+  const lvl = Math.min(1, Math.max(0, ((+level || 0) - LISTEN.off) / 0.08));
+  const boutW = smooth(Math.min(1, (listenState.bout || 0) / 0.45));
+  const w = lvl * boutW;
+  const side = (listenState.count % 2) ? -1 : 1;
+  dst.weight = w;
+  dst.headPitch = 0.024 * w * (0.70 + 0.30 * Math.sin(t * 3.4));
+  dst.headTilt = 0.022 * side * boutW;
+  dst.browUp = 0.10 * w;
+  dst.eyeWide = 0.05 * w;
+  return dst;
+}

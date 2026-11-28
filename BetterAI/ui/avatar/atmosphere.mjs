@@ -151,6 +151,68 @@ export function tuftMoodBias({ mood = '', strength = 0, tired = 0, startled = fa
   return Math.max(-0.35, Math.min(0.45, +bias.toFixed(4)));
 }
 
+/** Persistent zero-allocation state for expressive fox-ear tuft / ahoge micro-twitches. */
+export function createTuftTwitch(seed = 0.53) {
+  return {
+    seed: (+seed > 0 && +seed < 1) ? +seed : 0.53,
+    stepCount: 1,
+    nextIdleAt: 6.8,
+    activeAt: -99,
+    secondAt: -99,
+    amp: 0,
+    dir: 1,
+    cooldownUntil: -99,
+    lift: 0,
+    tiltX: 0,
+  };
+}
+
+function nextTuftRand(state) {
+  const n = state.stepCount++;
+  const v = Math.sin(n * 127.1 + state.seed * 311.7) * 43758.5453;
+  return v - Math.floor(v);
+}
+
+/** Advances the fox-ear tuft micro-twitch controller one frame (zero allocations):
+ *  - Spontaneous aperiodic single/double flicks every ~8.5–15 s while awake.
+ *  - Instant attentive perk when your voice starts, a new window appears, typing begins, or the cursor approaches. */
+export function tuftTwitchStep(state, { t = 0, asleep = false, voiceStarted = false, newWindow = false,
+                                        typed = false, hoverNotice = false } = {}) {
+  if (!state) return { lift: 0, tiltX: 0 };
+  if (asleep) {
+    state.lift = 0;
+    state.tiltX = 0;
+    return state;
+  }
+  const now = +t || 0;
+  const reactive = voiceStarted || newWindow || typed || hoverNotice;
+  if (reactive && now >= state.cooldownUntil) {
+    state.activeAt = now;
+    state.amp = (voiceStarted || hoverNotice) ? 0.28 : 0.22;
+    state.dir = -state.dir;
+    state.secondAt = voiceStarted ? now + 0.14 : -99;
+    state.cooldownUntil = now + 1.45;
+    state.nextIdleAt = Math.max(state.nextIdleAt, now + 6.2);
+  } else if (now >= state.nextIdleAt && now >= state.cooldownUntil) {
+    const u1 = nextTuftRand(state), u2 = nextTuftRand(state), u3 = nextTuftRand(state);
+    state.activeAt = now;
+    state.amp = 0.18 + 0.08 * u1;
+    state.dir = u2 < 0.5 ? -1 : 1;
+    state.secondAt = u3 > 0.68 ? now + 0.14 : -99;
+    state.cooldownUntil = now + 1.2;
+    state.nextIdleAt = now + 8.5 + 6.5 * u2;
+  }
+  const w = Math.max(tuftPulse(now - state.activeAt), 0.78 * tuftPulse(now - state.secondAt)) * state.amp;
+  state.lift = w;
+  state.tiltX = state.dir * 0.16 * w;
+  return state;
+}
+
+function tuftPulse(age) {
+  if (age <= 0 || age >= 0.26) return 0;
+  return smooth(age / 0.075) * smooth((0.26 - age) / 0.185);
+}
+
 // ── Three.js scene builders ──
 
 export function buildGroundShadow(THREE) {

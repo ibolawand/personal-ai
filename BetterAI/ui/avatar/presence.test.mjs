@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acknowledgement, focusStage, focusBody, writing, activeBody, LISTEN, listenStep, listenAway, listenNod, turnCue, WINDOW_VISIT, planWindowVisit, windowVisitMotion, CHARACTER_MOODS, BODY_MOODS, FACE_MOOD_CHANNELS, bodyMood, bodyMoodFor, bodyMoodFace, bodyCueStep, bodyCueActive, cutBodyCue, bodyCueLevel, bodyMoodChoice, BODY_CUE_MIN_SWITCH, characterAccent, headTurn, limitHeadTurn, HEAD_TURN_LIMIT, characterMood, vrmCharacterExpressions, clampPresetBlink, hasArkitFace, blinkExpressions, blinkPair, blinkWeights, faceTargets, poseTransitionTime, moodDynamics, planIdleFollowUp, cursorBreezeStep, trackWindowEdges, seatBalanceStep, createMicroExpressions, triggerMicroBlink, microExpressionStep } from './presence.mjs';
+import { acknowledgement, focusStage, focusBody, writing, activeBody, LISTEN, listenStep, listenAway, listenNod, turnCue, WINDOW_VISIT, planWindowVisit, windowVisitMotion, CHARACTER_MOODS, BODY_MOODS, FACE_MOOD_CHANNELS, bodyMood, bodyMoodFor, bodyMoodFace, bodyCueStep, bodyCueActive, cutBodyCue, bodyCueLevel, bodyMoodChoice, BODY_CUE_MIN_SWITCH, characterAccent, headTurn, limitHeadTurn, HEAD_TURN_LIMIT, characterMood, vrmCharacterExpressions, clampPresetBlink, hasArkitFace, blinkExpressions, blinkPair, blinkWeights, faceTargets, poseTransitionTime, moodDynamics, planIdleFollowUp, cursorBreezeStep, trackWindowEdges, seatBalanceStep, createMicroExpressions, triggerMicroBlink, microExpressionStep, hoverNoticeStep, quietMicroBreath, listenContour } from './presence.mjs';
 import * as THREE from './vendor/three.module.js';
 import { buildFigure } from './figure.mjs';
 import { makeIK } from './piano.mjs';
@@ -894,4 +894,41 @@ test('microExpressionStep drives 0.10–0.18 base mood, double-blink anti-chaini
   microExpressionStep(ms, { t: 4.0, state: 'idle', talk: 0 }, 1 / 60);
   for (let i = 1; i <= 6; i++) microExpressionStep(ms, { t: 4.0 + i / 60, state: 'speaking', talk: 0.65 }, 1 / 60);
   assert.ok(ms.parts.browUp > 0.14 && ms.parts.eyeWide > 0.06, 'speech onset & voice flux lift brows and eyes');
+});
+
+test('hoverNoticeStep, quietMicroBreath, and listenContour add subtle micro-awareness without arm drift or pops', () => {
+  // 1) hoverNoticeStep triggers when cursor calmly enters after >= 1.8 s away, then respects 7 s cooldown
+  let h = hoverNoticeStep(null, 0.8, 0.8, 0);
+  assert.equal(h.justTriggered, false);
+  h = hoverNoticeStep(h, undefined, undefined, 2.0);
+  h = hoverNoticeStep(h, 0.12, 0.76, 2.1);
+  assert.equal(h.justTriggered, true);
+  h = hoverNoticeStep(h, undefined, undefined, 2.30);
+  assert.ok(h.weight > 0.5 && h.browUp > 0.08 && h.smile > 0.06 && h.headTilt < -0.02);
+  // Leaving and re-entering within 7 s cooldown does not re-trigger
+  h = hoverNoticeStep(h, 0.9, 0.9, 3.0);
+  h = hoverNoticeStep(h, 0.10, 0.76, 5.2);
+  assert.equal(h.justTriggered, false);
+
+  // 2) quietMicroBreath stays 0 when busy/early, touches upper body only, and keeps < 0.002 rad/frame continuity
+  const qb = quietMicroBreath(8, 5);
+  assert.equal(qb.weight, 0);
+  let sawInhale = false, sawExhale = false, maxBoneStep = 0;
+  let prevChest = 0;
+  for (let t = 0; t < 25; t += 1 / 60) {
+    quietMicroBreath(t, 20, { tired: 0.3 }, qb);
+    assert.ok(!('leftUpperArm' in qb.bones) && !('rightHand' in qb.bones), 'never moves arms or IK hands');
+    if (qb.bones.chest[0] < -0.015) sawInhale = true;
+    if (qb.bones.chest[0] > 0.010 && qb.relaxed > 0.08) sawExhale = true;
+    maxBoneStep = Math.max(maxBoneStep, Math.abs(qb.bones.chest[0] - prevChest));
+    prevChest = qb.bones.chest[0];
+  }
+  assert.ok(sawInhale && sawExhale && maxBoneStep < 0.002, `smooth staggered quiet breath (maxStep=${maxBoneStep.toFixed(5)})`);
+
+  // 3) listenContour tracks live speech before pause-nod and clears on silence
+  let ls = null;
+  for (let i = 0; i < 20; i++) ls = listenStep(ls, 0.08, 1 / 30);
+  const lc = listenContour(ls, 0.08, 1.2);
+  assert.ok(lc.weight > 0.5 && lc.headPitch > 0.008 && lc.browUp > 0.05);
+  assert.equal(listenContour({ ...ls, talking: false }, 0, 1.5).weight, 0);
 });

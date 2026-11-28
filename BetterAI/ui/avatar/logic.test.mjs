@@ -1,5 +1,5 @@
 import { jumpClipWeight, JUMP_PREP, rebaseWalkFeet } from './logic.mjs';
-import { armEntry, armRelease, typingEyeStep, typingKeyCount, createAimChain, aimChainStep, crossfadeStep, walkTorsoPolish } from './logic.mjs';
+import { armEntry, armRelease, typingEyeStep, typingKeyCount, typingMicro, fingerMicroLife, createAimChain, aimChainStep, crossfadeStep, walkTorsoPolish } from './logic.mjs';
 // The avatar's decisions that need no 3D: poses, blinking, the mouth, where the orbiting props sit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -3204,4 +3204,49 @@ test('her hips never pop as a turn on the spot starts or its stepping foot chang
     prev = [out.hipSway, out.hipDrop];
   }
   assert.ok(worst < 0.003, `hips moved ${worst} m in one frame`);
+});
+
+test('fingerMicroLife rubs left thumb/index while thinking and taps resting perched/seated fingers without pressing into surfaces', () => {
+  const reuse = { joints: new Array(12).fill(0), thumb: 0 };
+  let sawThinkRub = false, sawQuietPause = false;
+  for (let t = 0; t < 9.0; t += 0.05) {
+    const l = fingerMicroLife(t, 'left', { thinking: true }, reuse);
+    assert.equal(l, reuse, 'reuses output object');
+    if (Math.abs(l.thumb) > 0.08 && Math.abs(l.joints[2]) > 0.08) sawThinkRub = true;
+    if (l.thumb === 0 && l.joints.every(v => v === 0)) sawQuietPause = true;
+    const r = fingerMicroLife(t, 'right', { thinking: true });
+    assert.ok(r.thumb === 0 && r.joints.every(v => v === 0), 'chin hand stays steady');
+  }
+  assert.ok(sawThinkRub && sawQuietPause, 'thinking fiddle comes in intermittent bouts');
+
+  // Perched/seated quiet ripples never push positive (into knee/ledge) and never fire on both hands simultaneously
+  let sawTap = false, maxDelta = 0, prevR = new Array(12).fill(0);
+  for (let t = 0; t < 30; t += 1 / 60) {
+    const l = fingerMicroLife(t, 'left', { perched: true });
+    const r = fingerMicroLife(t, 'right', { perched: true });
+    assert.ok(l.joints.every(v => v <= 0) && r.joints.every(v => v <= 0), 'taps lift away from surface, never stab in');
+    const lAct = l.joints.some(v => v < -0.01), rAct = r.joints.some(v => v < -0.01);
+    assert.ok(!(lAct && rAct), 'both hands never drum in mirrored lockstep');
+    if (lAct || rAct) sawTap = true;
+    for (let k = 0; k < 12; k++) maxDelta = Math.max(maxDelta, Math.abs(r.joints[k] - prevR[k]));
+    prevR = r.joints.slice();
+  }
+  assert.ok(sawTap && maxDelta < 0.06, `smooth subtle perched finger taps (maxDelta=${maxDelta.toFixed(4)})`);
+
+  // Music beat taps right index & middle cleanly while sleeping/busy stay zero
+  const beatTap = fingerMicroLife(2.0, 'right', { sitting: true, ambientBeat: 0.8, beatPhase: 0.72 });
+  assert.ok(beatTap.joints[1] < -0.10 && beatTap.joints[4] < -0.04, 'right index/middle tap along to music');
+  assert.ok(fingerMicroLife(2.0, 'right', { sitting: true, ambientBeat: 0.8, beatPhase: 0.72, asleep: true }).joints.every(v => v === 0));
+});
+
+test('typingMicro wraps eye scan on multi-line input and tilts inquisitively during mid-sentence pauses', () => {
+  const out = {};
+  assert.equal(typingMicro(null, true, 1, 5, 1.0, out).browUp, 0);
+  const active = typingMicro(0.2, true, 1, 24, 1.0, out);
+  assert.ok(active.headPitch > 0.01 && active.browUp > 0.04 && active.scanX < -0.05, 'wraps reading scan after first line');
+  const pauseL = typingMicro(2.8, true, 1, 14, 3.0);
+  const pauseR = typingMicro(2.8, true, -1, 14, 3.0);
+  assert.ok(pauseL.headTilt > 0.04 && pauseR.headTilt < -0.04, 'mid-pause tilts toward chosen side');
+  assert.ok(pauseL.browUp > 0.10 && pauseL.smile > 0.05, 'inquisitive brow & soft smile while waiting');
+  assert.equal(typingMicro(6.0, true, 1, 14, 6.0).headTilt, 0, 'clears before 6 s look-aside');
 });
