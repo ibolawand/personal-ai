@@ -207,6 +207,11 @@ def _with_year(day, month, year, today):
     d = _safe_date(today.year, month, day)
     if d and d < today - dt.timedelta(days=1):       # "12.1." in December means next year
         d = _safe_date(today.year + 1, month, day)
+        if not d and month == 2 and day == 29:       # 29 Feb jumps to the next leap year
+            for offset in range(2, 9):
+                d = _safe_date(today.year + offset, 2, 29)
+                if d:
+                    break
     return d
 
 
@@ -921,7 +926,10 @@ class NotionEngine:
                 every = "every " if _repeat_value(repeat or "weekly") == "weekly" else ""
                 names = " and ".join(d.capitalize() for d in days)
                 at = f" at {fmt_hour(parse_time(time))}" if time and parse_time(time) is not None else ""
-                return f"Added '{title}' {every}{names}{at}. I'll remind you {EVENT_REMINDER_MIN} minutes before each one."
+                tail = f" I'll remind you {EVENT_REMINDER_MIN} minutes before each one." if at else ""
+                clashes = [m.group(0) for r in results for m in [re.search(r"Heads up:.*", r)] if m]
+                clash_note = (" " + " ".join(dict.fromkeys(clashes))) if clashes else ""
+                return f"Added '{title}' {every}{names}{at}.{tail}{clash_note}"
             return " ".join(results)
         day = parse_day(date)
         if not day:
@@ -975,6 +983,8 @@ class NotionEngine:
         return scored[0][1] if scored and scored[0][0] >= 30 else None
 
     def move_event(self, title: str, new_date: str = "", new_time: str = "", date: str = ""):
+        if not (new_date or "").strip() and not (new_time or "").strip():
+            return "When should I move it to?"
         e = self._find_event(title, date)
         if not e:
             return f"I couldn't find an upcoming event matching '{title}'."
@@ -1016,11 +1026,43 @@ class NotionEngine:
         n = self._find_note(title)
         return bool(n) and _match_score(title, n["title"]) >= 80
 
-    def open_mynotion(self, what: str = ""):
-        """Start MyNotion (or bring it forward) on the calendar, a note, or its home page."""
+    BOOK_HINT_RE = re.compile(r"\b(book|books|notebook|notebooks|folder|buch|heft|ordner)\b", re.I)
+
+    @classmethod
+    def _clean_book_query(cls, title: str) -> str:
+        cleaned = cls.BOOK_HINT_RE.sub("", title or "")
+        cleaned = re.sub(r"^\s*(?:my|the|mein\w*|dein\w*)\s+", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" '\"")
+        return cleaned or (title or "").strip()
+
+    def _find_notebook(self, title: str):
+        query = self._clean_book_query(title)
+        if not query:
+            return None
+        best, score = None, 0
+        for nb in self.notebooks():
+            s = _match_score(query, nb["name"])
+            if s > score:
+                best, score = nb, s
+        return best if score >= 75 else None
+
+    def has_notebook(self, title: str) -> bool:
+        """Confident root-notebook match (used by fast-path 'open Biology')."""
+        return bool(self._find_notebook(title))
+
+    def launch_mynotion(self, target: str = "home") -> bool:
+        """Start MyNotion or focus its running window on `target`. Returns False if unbuilt."""
         if not os.path.exists(MYNOTION_BIN):
-            return "MyNotion isn't built yet — run build_app.sh in the MyNotion folder."
+            return False
+        subprocess.Popen([MYNOTION_BIN, f"--open={target}"], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        return True
+
+    def open_mynotion(self, what: str = "", on_room=None):
+        """Start MyNotion (or bring it forward) on the calendar, a notebook, a note, or its home page."""
         w = _norm(what)
+        on_room = on_room if on_room is not None else getattr(self, "on_room", None)
+        nb = None
         if w in ("", "mynotion", "my notion", "notion", "notes", "home", "app"):
             target, said = "home", "MyNotion"
         elif any(k in w for k in ("calendar", "schedule", "agenda", "week", "events")):
@@ -1029,13 +1071,25 @@ class NotionEngine:
             n = self._daily_note()                     # made from the template if it isn't there yet
             target, said = f"note:{n['id']}", "today's note"
         else:
+            nb = self._find_notebook(what)
             n = self._find_note(what)
-            if not n:
-                return f"I couldn't find a note called '{what}'. " + self._titles_hint()
-            target, said = f"note:{n['id']}", f"'{n['title']}'"
-        # a running MyNotion receives this and focuses itself; the new process exits right away
-        subprocess.Popen([MYNOTION_BIN, f"--open={target}"], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+            want_book = bool(self.BOOK_HINT_RE.search(what or ""))
+            nb_score = _match_score(self._clean_book_query(what), nb["name"]) if nb else 0
+            n_score = _match_score(what, n["title"]) if n else 0
+            if nb and (want_book or not n or nb_score > n_score or (nb_score >= 95 and n_score < 95)):
+                target, said = f"book:{nb['id']}", f"'{nb['name']}' notebook"
+                if callable(on_room):
+                    try:
+                        if on_room({"type": "open_book", "folder_id": nb["id"]}):
+                            return f"Opening {said} in MyNotion."
+                    except Exception:
+                        pass
+            elif n:
+                target, said = f"note:{n['id']}", f"'{n['title']}'"
+            else:
+                return f"I couldn't find a note or notebook called '{what}'. " + self._titles_hint()
+        if not self.launch_mynotion(target):
+            return "MyNotion isn't built yet — run build_app.sh in the MyNotion folder."
         return "Opening MyNotion." if target == "home" else f"Opening {said} in MyNotion."
 
     # ── older versions from MyNotion's daily backups ──
@@ -1088,7 +1142,10 @@ class NotionEngine:
         """Tool: bring back an older version of a note (or a deleted note) from MyNotion's daily backups."""
         if not self._backups():
             return "There are no backups yet (MyNotion makes one a day when it's open)."
-        before = parse_day(day or "yesterday") or dt.date.today() - dt.timedelta(days=1)
+        from Engines.Recall import past_day
+        before = past_day(day or "yesterday")
+        if not before:
+            return f"I couldn't understand the day '{day}'. Say e.g. 'yesterday', 'monday' or '5 november'."
         if before > dt.date.today():
             before = dt.date.today()
         current = self._find_note(title)

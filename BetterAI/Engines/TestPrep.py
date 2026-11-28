@@ -33,6 +33,7 @@ class TestPrep:
         self.untis, self.notion, self.quiz = untis, notion, quiz
         self.today, self.rng, self.clock = today, rng, clock
         self._failed = None            # (time, exception) of the last failed WebUntis lookup
+        self._reported = None          # (time, kind) of the last diagnostic, so one outage isn't logged every poll
         self._lock = threading.Lock()
 
     # ── subject → notebook map ──
@@ -68,9 +69,12 @@ class TestPrep:
             data = self._load_map()
             data[subject] = folder_id
             try:
-                os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-                with open(STATE_FILE, "w") as f:
+                folder = os.path.dirname(STATE_FILE)
+                os.makedirs(folder, exist_ok=True)
+                tmp = f"{STATE_FILE}.tmp.{os.getpid()}.{threading.get_ident()}"
+                with open(tmp, "w") as f:
                     json.dump({"subjects": data}, f)
+                os.replace(tmp, STATE_FILE)
             except OSError:
                 return False
         return True
@@ -101,6 +105,14 @@ class TestPrep:
     def _label(t: dict) -> str:
         return f"{t['subject']} test" if t["kind"] == "Test" else f"{t['subject']} {t['kind']}"
 
+    def _note_failure(self, e: Exception) -> None:
+        """A WebUntis outage every ten-minute poll is one problem, not twenty."""
+        now, kind = self.clock(), type(e).__name__
+        if self._reported and self._reported[1] == kind and now - self._reported[0] < 3600:
+            return
+        self._reported = (now, kind)
+        Diagnostics.problem("test_prep", kind)
+
     def _upcoming(self) -> list:
         failed = self._failed
         if failed and self.clock() - failed[0] < RETRY_AFTER:
@@ -130,7 +142,7 @@ class TestPrep:
             today = self.today()
             return [self._card(t, today) for t in tests]
         except Exception as e:
-            Diagnostics.problem("test_prep", type(e).__name__)
+            self._note_failure(e)
             return []
 
     # ── the quiz ──
@@ -139,7 +151,7 @@ class TestPrep:
         try:
             test = next((t for t in self._upcoming() if t["id"] == test_id), None)
         except Exception as e:
-            Diagnostics.problem("test_prep", type(e).__name__)
+            self._note_failure(e)
             return "I can't reach WebUntis right now.", ""
         if not test:
             return "That test isn't coming up any more.", ""
@@ -152,7 +164,9 @@ class TestPrep:
         if not picked:
             return f"Your {book['name']} notes don't have enough in them to quiz you on yet.", subject
         titles = {n.get("title") or "Untitled note" for n in self.notion.notebook_notes(book["id"])}
-        misses = [m for m in self.quiz._load().get("misses", []) if m.get("source") in titles]
+        quiz_data = self.quiz._load()
+        raw_misses = quiz_data.get("misses", []) if isinstance(quiz_data, dict) else []
+        misses = [m for m in raw_misses if isinstance(m, dict) and m.get("source") in titles]
         old = sorted(misses, key=lambda m: m.get("at", 0), reverse=True)[:MAX_OLD]
         chosen = self.rng.sample(picked, min(MAX_NOTES, len(picked)))
         base, extra = divmod(QUIZ_SIZE - len(old), len(chosen))
@@ -166,5 +180,5 @@ class TestPrep:
                 if c["notebook"] and c["notes"] > 0:
                     return f"I can quiz you on your {c['notebook']['name']} notes."
         except Exception as e:
-            Diagnostics.problem("test_prep", type(e).__name__)
+            self._note_failure(e)
         return ""

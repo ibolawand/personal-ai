@@ -83,7 +83,7 @@ def _nudges(facts) -> list:
         out.append(Topic("watch", "they've been watching videos for over an hour: suggest a stretch break or doing "
                                   "something they wanted to get done, playfully",
                          "you've been watching for over an hour 👀 stretch break? or something off your list first?",
-                         "stretch"))
+                         "shoulderRoll"))
     return out
 
 

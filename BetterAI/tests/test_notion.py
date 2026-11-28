@@ -226,3 +226,40 @@ def test_notebooks_and_their_notes(notion):
     assert notion.notebooks() == [{"id": 2, "name": "Analysis"}, {"id": 1, "name": "databases"}]
     assert sorted(n["title"] for n in notion.notebook_notes(1)) == ["Joins", "Normal forms"]
     assert notion.notebook_notes(2) == [] and notion.notebook_notes(99) == []
+
+
+def test_open_mynotion_matches_notebooks_and_uses_on_room_when_connected(notion, monkeypatch, tmp_path):
+    from Engines import NotionEngine
+    bin_path = tmp_path / "MyNotion"
+    bin_path.write_text("#!/bin/sh\n")
+    monkeypatch.setattr(NotionEngine, "MYNOTION_BIN", str(bin_path))
+
+    spawned = []
+    monkeypatch.setattr(NotionEngine.subprocess, "Popen", lambda cmd, **kw: spawned.append(cmd))
+
+    with notion._conn() as c:
+        uid = notion.user_id
+        c.execute("INSERT INTO FOLDERS (id, name, userID) VALUES (4, 'Biology', ?)", (uid,))
+        c.execute("INSERT INTO FOLDERS (id, name, userID) VALUES (5, 'Analysis', ?)", (uid,))
+    bio_note = notion._create_note("Biology", "<p>Cell structure</p>")
+    notion._create_note("Biology Lecture 1", "<p>Notes</p>")
+
+    assert notion.has_notebook("Biology") is True
+    assert notion.has_notebook("nonexistent") is False
+
+    # Connected MyNotion: open_book goes through on_room without spawning --open=book:4 (preserves 3D shelf animation)
+    queued = []
+    out = notion.open_mynotion("Biology notebook", on_room=lambda ev: queued.append(ev) or True)
+    assert "Biology" in out and "notebook" in out.lower()
+    assert queued == [{"type": "open_book", "folder_id": 4}]
+    assert spawned == []
+
+    # Exact note name without 'notebook' still opens that note cleanly
+    assert notion.open_mynotion("Biology", on_room=lambda ev: queued.append(ev) or True) == "Opening 'Biology' in MyNotion."
+    assert spawned[-1] == [str(bin_path), f"--open=note:{bio_note}"]
+
+    # Disconnected MyNotion: notebook falls back to CLI --open=book:<id>
+    spawned.clear()
+    out2 = notion.open_mynotion("Analysis", on_room=lambda ev: False)
+    assert "Analysis" in out2
+    assert spawned == [[str(bin_path), "--open=book:5"]]

@@ -57,7 +57,7 @@ def _num(x) -> str:
 def _eval(node):
     if isinstance(node, ast.Expression):
         return _eval(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
         return node.value
     if isinstance(node, ast.BinOp) and type(node.op) in OPS:
         left, right = _eval(node.left), _eval(node.right)
@@ -74,8 +74,9 @@ def _eval(node):
 
 
 def _prepare(expr: str) -> str:
-    s = expr.lower().strip().rstrip("?=. ")
-    s = s.replace("×", "*").replace("x", "*").replace("÷", "/").replace("^", "**").replace(",", "")
+    s = (expr or "").lower().strip().rstrip("?=. ")
+    s = s.replace("×", "*").replace("÷", "/").replace("^", "**").replace(",", "")
+    s = re.sub(r"(?<=[\d)])\s*x\s*(?=[\d(])", "*", s)
     s = re.sub(r"\bwhat(?:'s| is)\b|\bcalculate\b|\bhow much is\b", "", s)
     s = re.sub(r"(\d+(?:\.\d+)?)\s*%\s*of\s*", r"\1/100*", s)            # 17% of 2340
     s = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"(\1/100)", s)                   # 5% alone
@@ -89,10 +90,14 @@ def _prepare(expr: str) -> str:
 
 
 def calculate(expression: str):
+    if not (expression or "").strip():
+        return "What should I calculate?"
     try:
         value = _eval(ast.parse(_prepare(expression), mode="eval"))
     except ZeroDivisionError:
         return "That divides by zero."
+    except OverflowError:
+        return f"I can't calculate '{expression}': the result is too large."
     except (SyntaxError, ValueError, TypeError) as e:
         return f"I can't calculate '{expression}': {e if isinstance(e, ValueError) else 'not a maths expression'}."
     return f"{expression.strip()} = {_num(value)}"
@@ -127,7 +132,9 @@ def convert(value, from_unit: str, to_unit: str):
 def split_bill(total, people=1, tip_percent=0):
     """'The bill was 87.40, 3 people, 15% tip' -> each pays (bill + tip) / people."""
     try:
-        total, people, tip = float(total), max(1, int(float(people))), float(tip_percent or 0)
+        total = float(str(total).replace(",", "."))
+        people = max(1, int(float(people)))
+        tip = float(str(tip_percent or 0).replace(",", "."))
     except (TypeError, ValueError):
         return "I need the bill amount, how many people, and the tip in percent."
     tip_amount = total * tip / 100

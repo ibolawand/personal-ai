@@ -5,7 +5,7 @@ Aria overlay — a frameless, transparent, always-on-top orb with speech bubbles
     python main.py --voice    # wake word + speech
 
 Orb:   left-click → type a message · drag → move · right-click → menu
-       hover → shows recent messages · Esc → hide the text box
+       hover → her status (and recent messages while the text box is open) · Esc → hide the text box
 Cards: lists, the calendar and yes/no questions appear as a small card above the orb —
        tick items, click an event to open the calendar, or answer with the buttons.
 
@@ -13,6 +13,7 @@ Qt owns the main thread; Aria runs in a worker thread and talks to the UI
 through OverlayBridge (signals for state/messages, plain floats for audio levels).
 """
 
+import os
 import math
 import signal
 import sys
@@ -46,6 +47,19 @@ SEAT_LOST_S = 1.0              # her seat must look gone this long before she ho
 SEAT_BAN_S = 300                # a window she failed to land on is no seat for this long (no jump-and-drop loop)
 INPUT_IDLE_S = 15               # an empty text box nobody uses closes after this long
 LOOK_REACH = 200               # pixels from her middle at which she looks as far aside as she can
+FACE_SEEN_S = 1.5             # the camera's last sight of your face counts this long
+FACE_GAIN_X, FACE_GAIN_Y = 1.4, 0.9   # how far she turns for your face off-centre in the camera picture
+
+
+def face_look(face, talking, now):
+    """Where she looks without a glance: in a conversation, toward your face if the camera saw it just now (you sit
+    left of the camera = right in its unmirrored picture = she looks to the left); otherwise straight ahead (idle,
+    her eyes then wander on their own). `face` = (cx, cy, seen_at) or None."""
+    if not talking or not face or now - face[2] > FACE_SEEN_S:
+        return 0.0, 0.0
+    x = max(-1.0, min(1.0, (0.5 - face[0]) * FACE_GAIN_X))
+    y = max(-1.0, min(1.0, (0.5 - face[1]) * FACE_GAIN_Y))
+    return round(x, 3), round(y, 3)
 BUBBLE_MAX_W = 300
 BUBBLE_PAD_X, BUBBLE_PAD_Y = 13, 9
 MAX_CHARS = 280
@@ -70,7 +84,6 @@ STATE_LABELS = {
 BUBBLE_BG = QColor(18, 14, 28, 225)
 BUBBLE_TEXT = QColor(240, 236, 250)
 USER_TEXT = QColor(200, 185, 235)
-CLAUDE_BORDER = QColor(230, 150, 105, 150)     # Claude's lines when he talks with her (Engines/Duet.py)
 
 INPUT_STYLE = """
 QLineEdit {
@@ -134,12 +147,20 @@ class OverlayBridge(QObject):
     cardRequested = Signal(object)  # a card dict, or {"type": "clear", "kind": ...}
     micOpenChanged = Signal(bool)   # she started or stopped transcribing what is said
     actRequested = Signal(str)      # companion: a gesture for her avatar
+    visitRequested = Signal(int)    # companion: go and sit on this window (an X window id)
     glanceRequested = Signal(int, int, float)   # companion: look at this screen point for a few seconds
+    faceSeen = Signal(float, float)              # camera: where your face is in its picture (0..1 each)
     testChanged = Signal(object)    # the next test for her card ({"subject", "when"}) or None
     rainChanged = Signal(bool)      # rain is coming: she brings out her umbrella now and then
     beatChanged = Signal(float, float, float)   # the music's beat (bpm, seconds to the next beat, confidence)
     pianoChanged = Signal(bool)     # piano music plays: she plays along on a keyboard (Engines/Piano.py)
-    claudeRequested = Signal(str, str)  # Claude's figure while he talks with her (ui/claude_view.py): action, feeling
+    bodyMoodChanged = Signal(str, float, float, bool)   # what she is saying: body mood, strength, seconds, base
+    speechGestureRequested = Signal(str)                # sentence-level gesture synced to spoken audio piece
+    avatarSizeChanged = Signal(float)   # the settings slider: 1.0 = today's box, 0.8…2.5
+    scenePropsChanged = Signal(list)    # interactive props (books/notes) on her current surface
+    desktopEventReceived = Signal(dict) # physical nudge/poke triggered against an OS desktop element
+    desktopControllerChanged = Signal(object)
+    propClicked = Signal(str, str)      # clicked 3D scene prop: (prop_id, title)
 
     def __init__(self):
         super().__init__()
@@ -147,7 +168,6 @@ class OverlayBridge(QObject):
         self.state = "booting"
         self.mic = 0.0      # latest mic volume (mean abs, ~0..0.1)
         self.out = 0.0      # latest playback RMS (~0..0.3)
-        self.claude_out = 0.0   # the same while Claude speaks (his figure's mouth, not hers)
         self.speaking = (0.0, None)     # (time.monotonic() it started, her mouth's timeline) of what plays now
         self.timers = []    # pending reminders: [{"text", "kind", "due", "created"}]
         self.avatar_status = ""     # why the avatar can or can't show, for the self-check
@@ -193,6 +213,9 @@ class OverlayBridge(QObject):
     def get_text(self):
         return self._clip("get")
 
+    def get_selection(self):
+        return self._clip("get_sel")
+
     def set_text(self, text):
         self._clip("set", text)
 
@@ -220,6 +243,9 @@ class OverlayBridge(QObject):
         cb = QGuiApplication.clipboard()
         if op == "get":
             return cb.text()
+        if op == "get_sel":
+            from PySide6.QtGui import QClipboard
+            return cb.text(QClipboard.Selection) if cb.supportsSelection() else ""
         cb.setText(text)
 
     def message(self, role, text):
@@ -239,6 +265,9 @@ class OverlayBridge(QObject):
     def avatar_act(self, name):
         self.actRequested.emit(str(name))
 
+    def avatar_visit(self, window_id):
+        self.visitRequested.emit(int(window_id))
+
     def set_test(self, card):
         self.testChanged.emit(dict(card) if card else None)
 
@@ -248,15 +277,57 @@ class OverlayBridge(QObject):
     def set_beat(self, bpm, next_in, confidence):
         self.beatChanged.emit(float(bpm), float(next_in), float(confidence))
 
+    def set_body_mood(self, name, strength, seconds, base=False):
+        """A body mood from the words (Engines/VoiceStyle.py): name (or "" to clear), strength, how long it lasts,
+        and whether it is the slow overall base under the sentence moods."""
+        self.bodyMoodChanged.emit(str(name or ""), max(0.0, min(1.0, float(strength or 0))),
+                                  max(0.0, float(seconds or 0)), bool(base))
+
+    def speech_gesture(self, name):
+        """A sentence-level body gesture synced to the start of a spoken audio piece."""
+        if name:
+            self.speechGestureRequested.emit(str(name))
+
     def glance(self, x, y, seconds):
         self.glanceRequested.emit(int(x), int(y), float(seconds))
+
+    def set_face(self, cx, cy):
+        """The camera sees your face at (cx, cy), shares of its picture (only after school, Camera setting on)."""
+        self.faceSeen.emit(float(cx), float(cy))
+
+    def set_avatar_size(self, size):
+        """The settings slider: the overlay scales her box and everything that sits on it."""
+        self.avatarSizeChanged.emit(max(0.8, min(2.5, float(size or 1.0))))
 
     def set_piano(self, on):
         self.pianoChanged.emit(bool(on))
 
-    def claude(self, action, feeling=""):
-        """Claude's figure: "enter", "talk" (with the feeling of his line), "listen", "leave"."""
-        self.claudeRequested.emit(str(action), str(feeling))
+    def set_scene_props(self, props):
+        """Interactive props (books/notes) for her avatar to walk beside and push around."""
+        self.scenePropsChanged.emit(list(props or ()))
+
+    def set_desktop_controller(self, ctrl):
+        """Attach DesktopController so the overlay shares live desktop elements and executes window/icon nudges."""
+        self.desktopControllerChanged.emit(ctrl)
+
+    avatar_link = None          # the overlay's AvatarLink once her page exists (main.py replays its state to MyNotion)
+    _avatar_share = None
+    room_status = staticmethod(lambda: (False, False))   # -> (MyNotion's room shown, a MyNotion window subscribed)
+    room_push = staticmethod(lambda obj: None)            # sends {"type": "enter" | "leave"} to MyNotion's room
+
+    def set_room_link(self, status, push):
+        """main.py: how the overlay learns whether MyNotion's room is up, and how it tells the room she comes in."""
+        self.room_status, self.room_push = status, push
+
+    def set_avatar_share(self, fn):
+        """fn(method, args): her body's calls, also for MyNotion's room (it draws her while she's in there)."""
+        self._avatar_share = fn
+
+    def share_avatar(self, method, args):
+        fn = self._avatar_share
+        if fn is not None:
+            fn(method, args)
+
 
     def mic_level(self, volume):
         self.mic = volume
@@ -273,11 +344,7 @@ class OverlayBridge(QObject):
 
     def stop_talking(self):
         self.out = 0.0
-        self.claude_out = 0.0
         self.speaking = (time.monotonic(), None)
-
-    def feed_claude_audio(self, chunk):
-        self.claude_out = float(np.sqrt(np.mean(np.square(chunk)))) if len(chunk) else 0.0
 
 
 # ── Cards ─────────────────────────────────────────────────────────────────────
@@ -471,16 +538,24 @@ class Overlay(QWidget):
         if make_avatar:
             try:
                 self.avatar = make_avatar(self)
+                link = getattr(self.avatar, "link", None)
+                if link is not None:
+                    link._share = bridge.share_avatar
+                    bridge.avatar_link = link
             except Exception as e:      # she never stops the overlay: the orb is always there
                 print(f"[Avatar] couldn't be created: {type(e).__name__}")
                 bridge.avatar_status = f"couldn't be created ({type(e).__name__})"
         # her box: the view says how big it wants to be (a loaded model is taller than the built-in figure)
         self.avatar_w, self.avatar_h = getattr(self.avatar, "box", None) or (AVATAR_W, AVATAR_H)
+        self._avatar_base = getattr(self.avatar, "base_box", (self.avatar_w, self.avatar_h))
+        self._avatar_scale = self.avatar_h / self._avatar_base[1]
+        self._avatar_size = 1.0
         # with an avatar the window is taller, so cards keep their room above her
         self.win_w, self.win_h = WIN_W, WIN_H + (self.avatar_h - ORB_BOX if self.avatar else 0)
         self.full_h = self.win_h        # the wide layout's height
         self._avatar_on = False         # she is showing (the orb isn't painted)
         self._input_shaped = False      # clicks are limited by the X11 input shape, not by a mask
+        self._full_mask_size = None
         self._avatar_failed = False
         self._fed = {"level": 0.0, "look": 0.0, "props": 0.0, "room": 0.0}
         from ui.avatar_view import Travel
@@ -488,6 +563,27 @@ class Overlay(QWidget):
         self._seat_h = None             # how far above the bottom of her box a window's top is when she sits on it
         self._headroom = 0              # and how far above that her head reaches
         self._perch = None              # (window id, its left, its top) while she sits on top of another window
+        self._room_where = "desktop"    # desktop | entering | in_room (MyNotion's room draws her: ui/room_handover.py)
+        self._room_since = 0.0
+        self._room_check_at = -1.0
+        self._room_wid = None           # MyNotion's window, the last time it was in front
+        self._room_front = None         # the kind of app in front at the last check
+        # inside another app (ui/app_inside.py decides; ui/app_ledges.py says where she can be there)
+        self._inside_where = "out"      # out | going | in
+        self._inside_since = 0.0
+        self._inside_check_at = -1.0
+        self._inside_wid = None         # the window she's going to or in
+        self._inside_pid = None
+        self._inside_front = None       # the window in front at the last check (her time there starts with it)
+        self._inside_rect = None        # its frame (left, top, right, bottom) at the last check
+        self._inside_plan = None
+        self._inside_elements = None    # the last scan's elements (the next scan's scroll is read against them)
+        self._inside_ledges = []        # the plan's ledges with ids (≤ -2000) kept across scans (app_ledges.match_ledges)
+        self._inside_lost_at = None
+        self._inside_return = None      # (size, box position, floor) to go back to when she comes out
+        self._inside_anim = None        # visible parabolic jump arc when stepping into/out of an app
+        self._app_layout = None         # ui/app_layout.AppLayout, started on first use
+        self._light_sampler = None      # ui/desktop_light.LightSampler, started on first use
         self._aloft = False             # she jumped up onto a window and hasn't come down yet
         self._seat_lost = None          # (when, why): her seat looked gone; she hops down only if it stays gone
         self._dropping = False          # told to hop down, and she hasn't landed yet
@@ -496,6 +592,8 @@ class Overlay(QWidget):
         self._over = "unknown"          # the window over her middle last time we looked (a new one: she hides)
         self._beside, self._beside_at = None, None
         self._seat_bans = {}            # window id -> until when it is no seat for her (she missed it: _seat_gone)   # the windows right beside her, and where her box was then
+        self._scene_props = []          # auto-generated study props from Companion/AppContext
+        self._desktop_ctrl = None       # DesktopController for real OS windows & ~/Desktop icons
         self._hide_avatar = QTimer(self)
         self._hide_avatar.setSingleShot(True)
         self._hide_avatar.timeout.connect(lambda: self.avatar and not self._avatar_on and self.avatar.hide())
@@ -522,6 +620,7 @@ class Overlay(QWidget):
         self.flash_color = FLASH_COLORS["unknown"]
         self.t = 0.0
         self._last_tick = time.monotonic()
+        self._power_at = 0.0          # when the battery was last read (her frame rate and pixel ratio follow it)
         self.spin = 0.0            # plasma swirl phase (speeds up when busy/loud)
         self.particles = []        # sparks: {"x","y","vx","vy","age","life","size","hue","kind"}
         self.waves = []            # shockwave rings: {"age","life","strength"}
@@ -556,15 +655,20 @@ class Overlay(QWidget):
         bridge.remoteCommand.connect(self._on_remote)
         bridge.cardRequested.connect(self._on_card)
         bridge.actRequested.connect(self._on_act)
+        bridge.visitRequested.connect(self._on_visit)
         bridge.glanceRequested.connect(self._on_glance)
         bridge.testChanged.connect(lambda card: self.avatar and self.avatar.link.set_test(card))
         bridge.rainChanged.connect(lambda on: self.avatar and self.avatar.link.set_rain(on))
         bridge.beatChanged.connect(lambda *b: self.avatar and self.avatar.link.set_beat(*b))
-        bridge.claudeRequested.connect(self._on_claude)
+        bridge.bodyMoodChanged.connect(lambda *b: self.avatar and self.avatar.link.set_body_mood(*b))
+        bridge.speechGestureRequested.connect(lambda g: self.avatar and self.avatar.link.set_speech_gesture(g))
         bridge.pianoChanged.connect(lambda on: self.avatar and self.avatar.link.set_piano(on))
-        self._claude = None             # Claude's window (ui/claude_view.py), made the first time he's needed
-        self._claude_fed = 0.0
+        bridge.avatarSizeChanged.connect(self.set_avatar_size)
+        bridge.scenePropsChanged.connect(self._on_scene_props)
+        bridge.desktopControllerChanged.connect(lambda c: setattr(self, "_desktop_ctrl", c))
         self._glance = None             # (global QPoint, until monotonic time): where she looks instead of the mouse
+        self._face = None               # (cx, cy, monotonic time): where the camera last saw your face
+        bridge.faceSeen.connect(lambda cx, cy: setattr(self, "_face", (cx, cy, time.monotonic())))
 
         self._restore_position()
         self._floor_y = self._box_screen.y()    # where her box is when she stands (she jumps back down to it)
@@ -593,6 +697,42 @@ class Overlay(QWidget):
     def _avatar_rect(self) -> QRect:
         return QRect(self._bx, self._by, self.avatar_w, self.avatar_h)
 
+    def set_avatar_size(self, size):
+        """Scale her box (and everything measured in it) from the one setting, keeping its bottom-right corner and
+        shrinking it evenly if the screen cannot hold it (a 2.5× box is taller than a 768 px screen)."""
+        if not self.avatar:
+            return
+        self._avatar_size = max(0.8, min(2.5, float(size or 1.0)))
+        if self._inside_where == "in":
+            return                      # she's small inside an app: the new size applies when she comes out
+        self._resize_box(self._avatar_size)
+
+    def _resize_box(self, size, floor=0.8):
+        from ui.avatar_view import scaled_box
+        screen = self._screen_area()
+        w, h = scaled_box(size, self._avatar_base, (screen.width(), screen.height()), floor=floor)
+        if (w, h) == (self.avatar_w, self.avatar_h):
+            return
+        corner = self._box_screen + QPoint(self.avatar_w, self.avatar_h)
+        old_h = self.avatar_h
+        self.avatar_w, self.avatar_h = w, h
+        self._avatar_scale = h / self._avatar_base[1]
+        self.avatar.box = (w, h)
+        if hasattr(self.avatar.link, "set_box"):
+            self.avatar.link.set_box(w, h)
+        self.full_h = WIN_H + (h - ORB_BOX)
+        if self._seat_h is not None and old_h > 0:
+            ratio = h / old_h
+            self._seat_h *= ratio
+            self._headroom *= ratio
+        else:
+            self._seat_h, self._headroom = None, 0
+        self._perch, self._aloft, self._dropping, self._behind = None, False, False, None
+        self.avatar.link.stop_trip()
+        self._place(corner - QPoint(w, h))
+        self._floor_y = self._box_screen.y()
+        self._fed["room"] = self._fed["seats"] = self._fed["seat_h"] = 0.0
+
     def _wants_wide(self) -> bool:
         """Is anything up besides her (the orb, the text box, a bubble, a card)? The mouse over her isn't, by
         itself: the caption fits inside her box, and resizing the window every time the mouse crossed her made
@@ -604,6 +744,8 @@ class Overlay(QWidget):
         just her box, or the wide layout placed so it stays on the screen (her box keeps its place either way)."""
         if box is not None:
             self._box_screen = QPoint(box)
+            if self._inside_where == "in" and self._inside_rect:
+                self._inside_clip(self._inside_rect)     # (the clip is in her box's pixels)
         screen = self._screen_area()
         b = QRect(self._box_screen, QSize(self.avatar_w, self.avatar_h))
         wide = self._wants_wide()
@@ -615,11 +757,14 @@ class Overlay(QWidget):
             left = max(screen.left(), min(b.right() + 1 - w, screen.right() + 1 - w))
             top = max(screen.top(), min(b.bottom() + 1 - h, screen.bottom() + 1 - h))
             left = min(left, b.left())
-            top = min(top, max(b.top(), screen.top()))
-            w, h = max(w, b.right() + 1 - left), min(b.bottom(), screen.bottom()) + 1 - top
+            top = min(screen.bottom(), min(top, max(b.top(), screen.top())))
+            w = max(1, max(w, b.right() + 1 - left))
+            h = max(1, min(b.bottom(), screen.bottom()) + 1 - top)
         else:
-            left, top, w = b.left(), max(b.top(), screen.top()), self.avatar_w
-            h = min(b.bottom(), screen.bottom()) + 1 - top
+            left = b.left()
+            top = min(screen.bottom(), max(b.top(), screen.top()))
+            w = max(1, self.avatar_w)
+            h = max(1, min(b.bottom(), screen.bottom()) + 1 - top)
         bx, by = b.left() - left, b.top() - top
         changed = (bx, by, w, h, wide) != (self._bx, self._by, self.win_w, self.win_h, self._wide)
         self._bx, self._by, self.win_w, self.win_h, self._wide = bx, by, w, h, wide
@@ -629,12 +774,15 @@ class Overlay(QWidget):
                 # New size and new place in ONE request to the window manager. Resizing and then moving left a
                 # frame in between where the window had grown but not moved yet, with her drawn a few hundred
                 # pixels off: the flash when bubbles or the text box came up.
+                growing = w >= self.width() and h >= self.height()
                 self.setMinimumSize(min(w, self.width()), min(h, self.height()))
                 self.setMaximumSize(max(w, self.width()), max(h, self.height()))
-                if self.avatar:
+                if self.avatar and not growing:
                     self.avatar.setGeometry(self._avatar_rect())
                 self.setGeometry(left, top, w, h)
                 self.setFixedSize(w, h)
+                if self.avatar and growing:
+                    self.avatar.setGeometry(self._avatar_rect())
                 self.input.setGeometry(self._input_rect())
                 if self.card:
                     self.card.move(self._card_pos())
@@ -709,7 +857,288 @@ class Overlay(QWidget):
     def _shows_avatar(self) -> bool:
         a = self.avatar
         return bool(a and a.link.ready and not a.link.failed and self.isVisible()
-                    and self.state not in ("booting", "error"))
+                    and self.state not in ("booting", "error") and self._room_where != "in_room")
+
+    ROOM_CHECK_S = 0.25
+
+    def _room_step(self, now):
+        """Into MyNotion's room and back out (ui/room_handover.decide), a few times a second."""
+        if now - self._room_check_at < self.ROOM_CHECK_S:
+            return
+        self._room_check_at = now
+        from ui.desktop_windows import active_window_info
+        from ui.room_handover import decide, front_kind
+        info = active_window_info()
+        front = front_kind(info, os.getpid())
+        if self._room_where == "desktop" and front != self._room_front:
+            self._room_since = now                   # MyNotion's time in front starts when it comes to the front
+        self._room_front = front
+        if front == "mynotion":
+            self._room_wid = info[0]
+        try:
+            visible, subscribed = self.bridge.room_status()
+        except Exception:
+            visible, subscribed = False, False
+        state = self.state if self.isVisible() else "hidden"
+        arrived = bool(self._perch and self._perch[0] == self._room_wid)
+        where, action = decide(self._room_where, front, visible, subscribed, state, now, self._room_since, arrived)
+        if where != self._room_where:
+            self._room_where, self._room_since = where, now
+        link = getattr(self.avatar, "link", None)
+        if action == "walk_to_window" and link is not None and self._room_wid:
+            link.visit(self._room_wid)
+        elif action == "cancel" and link is not None:
+            link.stop_trip()
+        elif action == "fade_out_enter":
+            if link is not None and hasattr(link, "hop"):
+                link.hop()
+            ev = {"type": "enter"}
+            if self._room_wid:
+                from ui.desktop_windows import window_rect
+                win = window_rect(self._room_wid)
+                if win is not None:
+                    mid = self._box_screen.x() + self.avatar_w / 2
+                    ev["side"] = "left" if mid < (win.left + win.right) / 2 else "right"
+            self.bridge.room_push(ev)
+        elif action == "leave_fade_in":
+            self.bridge.room_push({"type": "leave"})
+            if hasattr(self.avatar, "setGeometry"):
+                self._sync_avatar()
+            if link is not None and hasattr(link, "hop"):
+                link.hop()
+        if action in ("fade_out_enter", "leave_fade_in"):
+            self.update()
+
+    INSIDE_CHECK_S = 0.5
+    PLAN_FRESH_S = 2.5          # a scan older than this is no layout
+
+    def _inside_step(self, now):
+        """Into the app in front and back out (ui/app_inside.decide_inside), twice a second."""
+        if now - self._inside_check_at < self.INSIDE_CHECK_S or self._room_where != "desktop":
+            return
+        self._inside_check_at = now
+        from ui import desktop_windows as dw
+        from ui.app_inside import NEVER, decide_inside
+        from ui.app_ledges import inside_plan, match_ledges
+        from ui.room_handover import front_kind
+        info = dw.active_window_info()
+        front = front_kind(info, os.getpid())
+        wid = info[0] if info else None
+        from ui.app_inside import GO_IN_AFTER_S, GO_IN_STATES
+        state = self.state if self.isVisible() else "hidden"
+        if self._inside_where == "out":
+            if wid != self._inside_front or state not in GO_IN_STATES:
+                self._inside_since = now            # this app's time in front (her free time) starts now
+            self._inside_front = wid
+            target = wid if front not in NEVER else None
+            if target:
+                self._inside_wid, self._inside_pid = target, info[3]
+        target = self._inside_wid if (self._inside_where != "out" or front not in NEVER) else None
+        win = dw.window_rect(target) if target else None
+        rect = (win.left, win.top, win.right, win.bottom) if win else None
+        plan = None
+        # (the tree is only read when it can matter: a couple of seconds before she might go in, or while she's
+        # going or in; an app answering accessibility calls all day costs it)
+        looking = self._inside_where != "out" or now - self._inside_since >= GO_IN_AFTER_S - self.SCAN_AHEAD_S
+        if rect and self._inside_pid and looking:
+            if self._app_layout is None:
+                from ui.app_layout import AppLayout
+                self._app_layout = AppLayout()
+            self._app_layout.request(self._inside_pid, (rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]))
+            got = self._app_layout.latest()
+            if got and got[0] == self._inside_pid and time.monotonic() - got[3] <= self.PLAN_FRESH_S:
+                sx, sy = rect[0] - got[1][0], rect[1] - got[1][1]     # the window moved since that scan
+                elements = [{**e, "x": e["x"] + sx, "y": e["y"] + sy} for e in got[2]] if (sx or sy) else got[2]
+                from ui.app_ledges import scroll_shift
+                dy = scroll_shift(self._inside_elements, elements) if self._inside_elements else None
+                keep_y = (self._perch[2] + (dy or 0)) if (self._inside_where == "in" and self._perch) else None
+                plan = inside_plan(elements, rect, self._avatar_base[1], keep_y=keep_y)
+                if plan is not None:
+                    plan["dy"] = dy
+                    self._inside_elements = elements
+        moved = 0.0
+        if rect and self._inside_rect:
+            moved = sum(abs(a - b) for a, b in zip(rect, self._inside_rect))   # moved, or resized
+        if plan is None:
+            self._inside_lost_at = self._inside_lost_at if self._inside_lost_at is not None else now
+        else:
+            self._inside_lost_at = None
+        arrived = bool(self._perch and self._perch[0] == self._inside_wid)
+        where, action = decide_inside(self._inside_where, front, wid, plan is not None, state, now,
+                                      self._inside_since, moved, arrived, self._inside_lost_at, self._inside_wid)
+        if where != self._inside_where:
+            print(f"[Inside] {self._inside_where} -> {where} ({action}; {front}, window {self._inside_wid}, "
+                  f"plan {'yes' if plan else 'no'}, {state})")
+            self._inside_where, self._inside_since = where, now
+        elif where == "out" and now - getattr(self, "_inside_said", 0.0) >= 10 and front not in NEVER:
+            self._inside_said = now
+            print(f"[Inside] waiting: {front}, {now - self._inside_since:.0f} s in front, "
+                  f"plan {'yes' if plan else 'no'}, {state}, looking {looking}")
+        link = getattr(self.avatar, "link", None)
+        if action == "walk_to_window" and link is not None:
+            link.visit(self._inside_wid)
+        elif action == "cancel" and link is not None:
+            link.stop_trip()
+        elif action == "step_in":
+            self._inside_plan = plan
+            self._inside_ledges = match_ledges([], plan["ledges"])
+            self._inside_rect = rect
+            self._step_in(rect, plan)
+        elif action == "step_out":
+            self._step_out()
+        if self._inside_where == "in" and plan is not None:
+            self._inside_rect = rect
+            self._inside_plan = plan
+            next_ledges = match_ledges(self._inside_ledges, plan["ledges"], dy=plan.get("dy"))
+            if not self._travel.done and self._inside_ledges:
+                shift = plan.get("dy") or 0
+                have = {l["id"] for l in next_ledges}
+                for old in self._inside_ledges:
+                    ny = old["y"] + shift
+                    if old["id"] not in have and rect[1] < ny < rect[3]:
+                        next_ledges.append({**old, "y": ny})
+            self._inside_ledges = next_ledges
+            if not self._inside_anim:
+                self._inside_floor(rect)
+            else:
+                self._floor_y = rect[3] - self.avatar_h - 4
+                tx = max(rect[0], min(rect[2] - self.avatar_w, self._inside_anim["to"].x()))
+                self._inside_anim["to"] = QPoint(tx, self._floor_y)
+                self._inside_anim["rect"] = rect
+            self._inside_clip(rect)
+        self._inside_rect = rect if self._inside_where != "out" else None
+        if self._inside_where == "out":
+            self._inside_plan, self._inside_ledges, self._inside_elements = None, [], None
+
+    SCAN_AHEAD_S = 2.0          # start reading an app's layout this long before she might go in
+    JUMP_IN_FOR_S = 15.0        # after going in she's asked to jump onto a ledge for this long
+
+    def _inside_floor(self, rect):
+        """Inside: her floor is the window's bottom, and her box stays within its sides (it moved or was resized).
+        Never yank her box while a walk or perch jump is in flight."""
+        self._floor_y = rect[3] - self.avatar_h - 4
+        if not self._travel.done:
+            return
+        x = max(rect[0], min(rect[2] - self.avatar_w, self._box_screen.x()))
+        y = self._box_screen.y() if (self._perch or self._aloft) else self._floor_y
+        if (x, y) != (self._box_screen.x(), self._box_screen.y()):
+            self._place(QPoint(x, y))
+
+    def _inside_clip(self, rect):
+        link = getattr(self.avatar, "link", None)
+        if link is not None and rect:
+            box = self._box_screen
+            link.set_clip({"left": rect[0] - box.x(), "top": rect[1] - box.y(),
+                           "right": rect[2] - box.x(), "bottom": rect[3] - box.y()})
+
+    def _step_in(self, rect, plan):
+        """She jumps in: small, leaping from the window's top edge down to the window's floor inside."""
+        self._inside_return = (QPoint(self._box_screen), self._floor_y, self._perch if self._aloft else None)
+        pre_top = self._box_screen.y()
+        self._resize_box(plan["scale"], floor=0.2)
+        self._perch, self._aloft, self._dropping, self._behind = None, False, False, None
+        link = getattr(self.avatar, "link", None)
+        if link is not None:
+            link.stop_trip()                        # always clear perched/walk/visit even if size was unchanged
+            if hasattr(link, "hop"):
+                link.hop()
+            if hasattr(link, "set_desktop_elements"):
+                link.set_desktop_elements({"windows": [], "icons": []})   # (the desktop's icons aren't in here)
+        half = self.avatar_w // 2
+        cx = max(rect[0] + half, min(rect[2] - half, self._box_screen.x() + half))
+        end_y = rect[3] - self.avatar_h - 4
+        start_y = max(rect[1], min(end_y, pre_top))
+        self._place(QPoint(cx - half, start_y))
+        self._floor_y = end_y
+        self._fed["seats"] = 0.0
+        self._inside_jump = time.monotonic() + self.JUMP_IN_FOR_S   # she jumps up onto a ledge (asked till she does)
+        self._inside_stood = False
+        self._inside_anim = {
+            "kind": "in",
+            "from": QPoint(cx - half, start_y),
+            "to": QPoint(cx - half, end_y),
+            "t0": time.monotonic(),
+            "dur": 0.50,
+            "arc": min(48.0, 26.0 + max(0, end_y - start_y) * 0.08),
+            "rect": rect,
+        }
+        self._inside_clip(rect)
+
+    def _step_inside_anim(self, now):
+        anim = getattr(self, "_inside_anim", None)
+        if not anim:
+            return
+        p = min(1.0, max(0.0, (now - anim["t0"]) / anim["dur"]))
+        e = p * (2.0 - p)
+        fx, fy = anim["from"].x(), anim["from"].y()
+        tx, ty = anim["to"].x(), anim["to"].y()
+        x = int(round(fx + (tx - fx) * e))
+        y = int(round(fy + (ty - fy) * e - anim["arc"] * math.sin(math.pi * p)))
+        rect = anim.get("rect") or self._inside_rect
+        if rect and anim["kind"] == "in":
+            y = min(rect[3] - self.avatar_h, y)
+        self._place(QPoint(x, y))
+        if p >= 1.0:
+            self._inside_anim = None
+            self._fed["seats"] = 0.0
+            self._place(anim["to"])
+            link = getattr(self.avatar, "link", None)
+            if link is not None and anim["kind"] == "in":
+                if hasattr(link, "act"):
+                    link.act("happy")
+                elif hasattr(link, "do"):
+                    link.do("happy")
+
+    def _step_out(self):
+        """Back out at the size you chose: on the window she sat on before, if it's still there as it was; else on
+        her floor, where she was. Never on air."""
+        self._inside_anim = None
+        link = getattr(self.avatar, "link", None)
+        if link is not None:
+            link.set_clip(None)
+            link.stop_trip()
+            if hasattr(link, "hop"):
+                link.hop()
+        at, floor, perch = self._inside_return or (QPoint(self._box_screen), self._floor_y, None)
+        self._inside_return = None
+        self._inside_rect = None
+        self._resize_box(self._avatar_size)
+        from ui.desktop_windows import window_rect
+        win = window_rect(perch[0]) if perch else None
+        if perch and win and (win.left, win.top) == (perch[1], perch[2]):
+            self._place(at)
+            self._floor_y = floor
+            self._perch, self._aloft = perch, True
+        else:
+            self._place(QPoint(at.x(), floor))
+            self._floor_y = floor
+            self._perch, self._aloft = None, False
+        self._fed["seats"] = 0.0
+
+    def _inside_seats(self, link, box, free, standing):
+        """Inside an app: her seats are its ledges, her hideouts its pictures (_watch_seats does the rest)."""
+        from ui.desktop_windows import usable_seats
+        now = time.monotonic()
+        cx = box.center().x()
+        link.set_hideouts([])           # (ducking behind its pictures needs its own cover handling: not yet)
+        out = []
+        on_floor = (not self._aloft and not self._perch and self._behind is None
+                    and not self._dropping and not self._inside_anim and self._box_screen.y() == self._floor_y)
+        min_rise = (self._seat_h + max(12, round(self.avatar_h * 0.05))) if self._seat_h else 0
+        if on_floor:
+            for s in usable_seats(free, self._seat_bans, now):
+                if s.right - s.left >= self.avatar_w * 0.5 and (not min_rise or box.bottom() - s.top > min_rise):
+                    out.append({"x": (s.left + s.right) // 2 - cx, "half": (s.right - s.left) // 2,
+                                "y": s.top - box.bottom(), "corners": [], "id": s.id})
+        link.set_seats(out, self._floor_y - self._box_screen.y())
+        jump = getattr(self, "_inside_jump", None)
+        if jump and (self._aloft or self._perch or self._dropping or now > jump):
+            self._inside_jump = None    # she's up (or it didn't work out: her own idle takes over)
+        elif jump and out and standing and self._travel.done and hasattr(link, "do"):
+            if not getattr(self, "_inside_stood", False):
+                self._inside_stood = True
+                link.do("stand")
+            link.do("perch")
 
     def _sync_avatar(self):
         """Bring her in or send her away to match the state. Called on every state change, when the overlay is
@@ -752,21 +1181,13 @@ class Overlay(QWidget):
                 self._hide_avatar.start(FADE_MS)
         self.update()
 
-    def _feed_avatar(self, now):
-        """What she needs to know while she shows, no more often than it can matter."""
-        link = self.avatar.link
+    def _feed_body(self, link, now):
+        """Her state, talk level and speech: wherever her body is (the overlay, or MyNotion's room, which the link
+        shares them with while the overlay doesn't show her)."""
         from Engines.AvatarEvents import focus_scene
         link.set_focus(focus_scene(self.bridge.timers, time.time()))
         link.set_state(self.state)
-        # the text box open or a card up: you're dealing with her, so she stays where she is
-        link.set_engaged(bool(self.input.isVisible() or self.card or (self._claude and self._claude.showing)))
-        # typing to her: she watches the box while you type (told only that a key was typed, never what)
-        link.set_typing(self.input.isVisible())
-        if self.bridge.typed_at != self._fed.get("typed", 0.0):
-            self._fed["typed"] = self.bridge.typed_at
-            if self.input.isVisible():
-                link.typed()
-        if now - self._fed["level"] >= 1 / 20:
+        if now - self._fed.get("level", 0.0) >= 1 / 20:
             self._fed["level"] = now
             link.set_level(self.bridge.mic, self.bridge.out)
         # her mouth's timeline, once per piece of speech, with how long ago it started (it plays on the page's clock)
@@ -774,13 +1195,32 @@ class Overlay(QWidget):
         if speaking is not self._fed.get("speech"):
             self._fed["speech"] = speaking
             link.set_speech(speaking[1], time.monotonic() - speaking[0])
+
+    def _feed_avatar(self, now):
+        """What she needs to know while she shows, no more often than it can matter."""
+        link = self.avatar.link
+        self._feed_body(link, now)
+        # the text box open or a card up: you're dealing with her, so she stays where she is
+        link.set_engaged(bool(self.input.isVisible() or self.card))
+        # typing to her: she watches the box while you type (told only that a key was typed, never what)
+        link.set_typing(self.input.isVisible())
+        if self.bridge.typed_at != self._fed.get("typed", 0.0):
+            self._fed["typed"] = self.bridge.typed_at
+            if self.input.isVisible():
+                link.typed()
         if now - self._fed["look"] >= 1 / 15:
             self._fed["look"] = now
             glance = self._glance if self._glance and time.monotonic() < self._glance[1] else None
-            r, p = self._avatar_rect(), self.mapFromGlobal(glance[0] if glance else QCursor.pos())
-            # near her the mouse is where she looks (and what it hovers); far across the screen she only glances
-            link.look_at(max(-1.0, min(1.0, (p.x() - r.center().x()) / LOOK_REACH)),
-                         max(-1.0, min(1.0, (r.center().y() - p.y()) / LOOK_REACH)))
+            r = self._avatar_rect()
+            # She doesn't follow the mouse (Lala: it felt like being tracked). Without a glance she is told "straight
+            # ahead": while she talks, listens or the text box/card is open she looks at you; idle, the target stays
+            # still, so after a few seconds her eyes wander round on their own (avatar.js gazeWander).
+            if glance:
+                p = self.mapFromGlobal(glance[0])
+                link.look_at(max(-1.0, min(1.0, (p.x() - r.center().x()) / LOOK_REACH)),
+                             max(-1.0, min(1.0, (r.center().y() - p.y()) / LOOK_REACH)))
+            else:
+                link.look_at(*face_look(self._face, self._talking(), time.monotonic()))
             # where the pointer itself is, beside her (she may reach for it), and whether it moved: the pointer, not
             # her box moving under it
             cursor = QCursor.pos()
@@ -791,7 +1231,11 @@ class Overlay(QWidget):
         if now - self._fed.get("room", 0.0) >= 0.5:
             self._fed["room"] = now
             link.set_room(*self._room())
-        if self._seat_h is None and hasattr(self.avatar, "ask_seat_height"):
+        # Her seat height is asked again every few seconds: asked once at start, the page could answer before it
+        # was sized to her box (13 px instead of ~200), and every landing on a window then looked like a miss
+        # ("no window under her after landing") and she hopped straight back down.
+        if (self._seat_h is None or now - self._fed.get("seat_h", 0.0) >= 5) and hasattr(self.avatar, "ask_seat_height"):
+            self._fed["seat_h"] = now
             self.avatar.ask_seat_height(self._got_seat_height)
         if now - self._fed.get("seats", 0.0) >= (0.25 if self._perch else 0.6) and self._seat_h:
             self._fed["seats"] = now
@@ -805,10 +1249,46 @@ class Overlay(QWidget):
             self._fed["props"] = now
             from ui.avatar_view import props_for
             link.set_props(props_for(self.state, self.bridge.mic_open, self.bridge.timers, time.time()))
+        if now - self._fed.get("desktop_ev", 0.0) >= 0.4 and hasattr(self.avatar, "ask_desktop_event"):
+            self._fed["desktop_ev"] = now
+            self.avatar.ask_desktop_event(self._on_desktop_event)
+        if now - self._fed.get("light", 0.0) >= 1.5 and QGuiApplication.platformName() == "xcb":
+            self._fed["light"] = now
+            if self._light_sampler is None:
+                from ui.desktop_light import LightSampler
+                self._light_sampler = LightSampler()
+            sc = self._screen_area()
+            box = (self._box_screen.x(), self._box_screen.y(),
+                   self._box_screen.x() + self.avatar_w, self._box_screen.y() + self.avatar_h)
+            container = self._inside_rect if self._inside_where == "in" else None
+            self._light_sampler.request(box, (sc.left(), sc.top(), sc.right(), sc.bottom()), container=container)
+            amb = self._light_sampler.latest()
+            if amb is not None and hasattr(link, "set_ambient_light"):
+                link.set_ambient_light(amb)
+
+    def _sync_power(self):
+        """While on battery, cap her at 60 fps and a 1.5x pixel ratio; plugged in, back to the screen's own rate."""
+        status = ""
+        try:
+            from Engines.Battery import read_battery
+            got = read_battery()
+            status = got[1] if got else ""
+        except Exception:
+            pass
+        if not hasattr(self.avatar, "set_power"):
+            return
+        try:
+            self.avatar.set_power(status)
+        except Exception as e:
+            print(f"[Avatar] power settings: {e}")
 
     def _room(self):
-        """Pixels of screen beside her box, (left, right): how far she may walk about on this screen."""
+        """Pixels of screen beside her box, (left, right): how far she may walk about on this screen (inside an
+        app: within its window)."""
         box = self._avatar_rect().translated(self.pos())
+        if self._inside_where == "in" and self._inside_rect:
+            r = self._inside_rect
+            return max(0, box.left() - r[0]), max(0, r[2] - box.right())
         screen = (self.screen() or QApplication.primaryScreen()).availableGeometry()
         return max(0, box.left() - screen.left()), max(0, screen.right() - box.right())
 
@@ -822,9 +1302,14 @@ class Overlay(QWidget):
         self._headroom = headroom if headroom is not None else self.avatar_h - px
 
     def _seats_here(self):
-        """The open windows and the seats on them (ui/desktop_windows.py), for her box on this screen."""
-        from ui.desktop_windows import open_windows, seats
+        """The open windows and the seats on them (ui/desktop_windows.py), for her box on this screen. Inside an app:
+        its ledges instead (they ride along with the content like a window she sits on)."""
+        from ui.desktop_windows import Seat, Win, open_windows, seats
         screen = self._screen_area()
+        if self._inside_where == "in":
+            ledges = self._inside_ledges
+            return ([Win(l["id"], l["x0"], l["y"], l["x1"], l["y"] + 1) for l in ledges],
+                    [Seat(l["id"], l["x0"], l["x1"], l["y"]) for l in ledges], screen)
         windows = open_windows(own=int(self.winId()))
         room = (screen.left(), screen.top(), screen.right(), screen.bottom())
         return windows, seats(windows, room, above=int(self._headroom) + 4), screen
@@ -846,9 +1331,12 @@ class Overlay(QWidget):
             wid, left, top = self._perch
             mine = next((w for w in windows if w.id == wid), None)
             if mine and (mine.left, mine.top) != (left, top):        # it moved: so does she
-                self._place(self._box_screen + QPoint(mine.left - left, mine.top - top))
+                dx, dy = mine.left - left, mine.top - top
+                self._place(self._box_screen + QPoint(dx, dy))
                 self._perch = (wid, mine.left, mine.top)
                 box = self._avatar_rect().translated(self.pos())
+                if abs(dx) + abs(dy) >= 6 and hasattr(link, "seat_jolt"):
+                    link.seat_jolt(dx, dy, False)
             cx = box.center().x()
             if any(s.id == wid and s.left <= cx <= s.right for s in free):
                 self._seat_lost = None
@@ -859,8 +1347,11 @@ class Overlay(QWidget):
         from ui.desktop_windows import covering, hideouts, usable_seats
         here = (box.left(), box.top(), box.right(), box.bottom())
         standing = not self._aloft and not self._perch and self._travel.done and self._behind is None
+        if self._inside_where == "in":
+            self._inside_seats(link, box, free, standing)
+            return
         # (only edges she can walk out past with her whole box still on this screen)
-        room = self.avatar_w // 2 + WALK_OUT_PX
+        room = self.avatar_w // 2 + round(WALK_OUT_PX * self._avatar_scale)
         fits = lambda x, out: x >= screen.left() + room if out < 0 else x <= screen.right() - room   # noqa: E731
         link.set_hideouts([{"id": e.id, "x": e.x - box.center().x(), "out": e.out} for e in hideouts(windows, here)
                            if fits(e.x, e.out)] if standing else [])
@@ -899,13 +1390,66 @@ class Overlay(QWidget):
                     corners = [end for end, at, edge in ((-1, left, win and win.left), (1, right, win and win.right))
                                if win and abs(at - edge) <= 2]
                     out.append({"x": (left + right) // 2 - box.center().x(), "half": (right - left) // 2,
-                                "y": s.top - box.bottom(), "corners": corners})
-        # an app maximized: the top edge of the bottom panel (the bottom of the work area) is a seat, just below
-        # her feet: she sits down onto it where she stands
+                                "y": s.top - box.bottom(), "corners": corners, "id": s.id})
+        # an app maximized, or she stands at the bottom of the screen: the top edge of the bottom panel (the bottom of
+        # the work area) is a seat, just below her feet: she sits down onto it where she stands (sitting "on the
+        # floor" there floated over the app behind her: her feet are a little above the panel)
         from ui.desktop_windows import any_maximized
-        if standing and not self._dropping and any_maximized(own=int(self.winId())):
+        at_bottom = box.bottom() >= screen.bottom() - 4
+        if standing and not self._dropping and (at_bottom or any_maximized(own=int(self.winId()))):
             out.append({"x": 0, "half": screen.width(), "y": screen.bottom() + 1 - box.bottom() - 1, "low": 1})
         link.set_seats(out, self._floor_y - self._box_screen.y())
+        self._sync_scene_props(link, box)
+
+    def _on_scene_props(self, props):
+        self._scene_props = list(props or ())
+
+    def _on_desktop_event(self, ev):
+        if not isinstance(ev, dict):
+            return
+        if self._desktop_ctrl:
+            area = self._screen_area()
+            screen = (area.left(), area.top(), area.right(), area.bottom())
+            own_wid = int(self.winId()) if hasattr(self, "winId") else None
+            self._desktop_ctrl.handle_avatar_event(ev, screen=screen, own_wid=own_wid)
+        self.bridge.desktopEventReceived.emit(ev)
+
+    def _sync_scene_props(self, link, box):
+        """Sync study books (MyNotion) and real OS desktop elements (windows + ~/Desktop icons)."""
+        if hasattr(link, "set_desktop_elements") and self._desktop_ctrl and not self._perch:
+            area = self._screen_area()
+            screen = (area.left(), area.top(), area.right(), area.bottom())
+            own_wid = int(self.winId()) if hasattr(self, "winId") else None
+            snap = self._desktop_ctrl.visible_snapshot(screen=screen, own_wid=own_wid)
+            floor_y = self._floor_y + self.avatar_h
+            cx = box.center().x()
+            win_out = [{
+                "id": w["id"], "title": w["title"], "movable": w["movable"],
+                "leftPx": int(w["left"] - cx), "rightPx": int(w["right"] - cx),
+                "topPx": int(floor_y - w["top"]), "bottomPx": int(floor_y - w["bottom"]),
+            } for w in snap.get("windows") or ()]
+            icon_out = [{
+                "id": ic["id"], "name": ic["name"], "path": ic["path"], "kind": ic["kind"],
+                "xPx": int(ic["x"] - cx), "yPx": int(floor_y - ic["y"]), "covered": bool(ic.get("covered")),
+            } for ic in snap.get("icons") or ()]
+            link.set_desktop_elements({"windows": win_out, "icons": icon_out})
+
+        if not hasattr(link, "set_scene_props"):
+            return
+        raw = self._scene_props
+        if not raw:
+            link.set_scene_props([])
+            return
+        surface = str(self._perch[0]) if self._perch else "floor"
+        formatted = []
+        for i, p in enumerate(raw):
+            item = dict(p)
+            item["xPx"] = round((-120 if i % 2 == 0 else 120) + (i // 2) * (-75 if i % 2 == 0 else 75))
+            item["minPx"] = -260
+            item["maxPx"] = 260
+            item["surface"] = surface
+            formatted.append(item)
+        link.set_scene_props(formatted)
 
     def _seat_gone(self, link, why):
         """Her seat looks gone. One reading isn't enough (a window being redrawn, raised or read mid-move looks gone
@@ -913,6 +1457,8 @@ class Overlay(QWidget):
         now = time.monotonic()
         if self._seat_lost is None:
             self._seat_lost = (now, why)
+            if self._perch and self._perch[0] != PANEL and hasattr(link, "seat_jolt"):
+                link.seat_jolt(0, 0, True)
             return
         if now - self._seat_lost[0] < SEAT_LOST_S:
             return
@@ -977,8 +1523,9 @@ class Overlay(QWidget):
         windows, free, _ = self._seats_here()
         box = self._avatar_rect().translated(self.pos())
         edge, cx = box.bottom() - self._seat_h, box.center().x()
+        tol = 18 if self._inside_where == "in" else 12
         for w in reversed(windows):
-            if abs(w.top - edge) <= 12 and w.left <= cx <= w.right:
+            if abs(w.top - edge) <= tol and w.left <= cx <= w.right:
                 return w.id, w.left, w.top
         # (for the log: where she is and the nearest window top under her middle)
         near = min((w for w in windows if w.left <= cx <= w.right), key=lambda w: abs(w.top - edge), default=None)
@@ -1037,56 +1584,25 @@ class Overlay(QWidget):
         if state in FLASH_COLORS:
             self.flash = 1.0 if state == "unknown" else 2.5  # alerts pulse longer
             self.flash_color = FLASH_COLORS[state]
-            if self._avatar_on and self.state != "sleeping":
+            if self._avatar_on:
                 self.avatar.link.hop()
             return
+        if state == "sleeping":
+            state = "companion"
         self.state = state
         self._sync_avatar()
 
     def _on_act(self, name):
-        if self._shows_avatar() and self.state != "sleeping":
+        if self._shows_avatar() or (self.avatar and self._room_where == "in_room"):
             self.avatar.link.act(name)
 
-    # ── Claude beside her while they talk (Engines/Duet.py, ui/claude_view.py) ──
+    def _on_visit(self, window_id):
+        if self._shows_avatar():
+            self.avatar.link.visit(window_id)
 
-    def _claude_box(self):
-        r = self._anchor_rect().translated(self.pos())
-        return r.left(), r.top(), r.width(), r.height()
-
-    def _claude_screen(self):
-        s = self._screen_area()
-        return s.left(), s.top(), s.right() + 1, s.bottom() + 1
-
-    def _on_claude(self, action, feeling):
-        if action == "enter":
-            if self._claude is None:
-                try:
-                    from ui import avatar_view, claude_view
-                    ok, why = avatar_view.available("")
-                    self._claude = claude_view.make_window() if ok else False
-                    if not ok:
-                        print(f"[Claude] no figure: {why}")
-                except Exception as e:
-                    print(f"[Claude] no figure: {type(e).__name__}: {e}")
-                    self._claude = False
-            if self._claude:
-                self._claude.appear(self._claude_box(), self._claude_screen())
-            return
-        if not self._claude:
-            return
-        if action == "talk":
-            self._claude.say(feeling or "neutral")
-            # she looks at him while he talks
-            self._glance = (self._claude.geometry().center() - QPoint(0, 60), time.monotonic() + 60)
-        elif action == "listen":
-            self._claude.listen()
-            self._glance = None
-        elif action == "leave":
-            self._claude.leave()
-            self._glance = None
-        if self.avatar:
-            side = -1 if self._claude.x() < self._claude_box()[0] else 1
-            self.avatar.link.set_conversation("claude" if action == "talk" else "aria" if action == "listen" else "off", side)
+    def _talking(self):
+        """In a conversation with you: she speaks, listens or thinks, or the text box / a card is open."""
+        return self.state in ("listening", "thinking", "speaking") or bool(self.input.isVisible() or self.card)
 
     def _on_glance(self, x, y, seconds):
         self._glance = (QPoint(x, y), time.monotonic() + seconds)
@@ -1098,6 +1614,10 @@ class Overlay(QWidget):
             return
         if cmd == "ping":
             return                      # only checks she's running: the orb stays as it is
+        if cmd.startswith("act:"):          # a dev check: her avatar does that now (ui/instance.py)
+            if self._shows_avatar():
+                self.avatar.link.do(cmd[4:])
+            return
         if not self.isVisible():
             self.show()
         self._add_wave(0.6)
@@ -1112,13 +1632,11 @@ class Overlay(QWidget):
 
     def _on_message(self, role, text):
         text = " ".join(text.split())
-        if role == "claude":
-            text = "Claude: " + text
         if len(text) > MAX_CHARS:
             text = text[:MAX_CHARS].rsplit(" ", 1)[0] + "…"
         stay = 5.0 if role == "user" else max(7.0, len(text) / 14)
         now = time.monotonic()
-        if role in ("aria", "claude"):
+        if role == "aria":
             # keep the user line visible as long as the reply it belongs to
             for b in self.bubbles[-1:]:
                 if b["role"] == "user":
@@ -1176,6 +1694,9 @@ class Overlay(QWidget):
     # ── Animation ──
 
     def _tick(self):
+        if self.avatar:
+            self._room_step(time.monotonic())
+            self._inside_step(time.monotonic())
         if not self.isVisible():
             self._last_tick = time.monotonic()      # started hidden from MyNotion: nothing to draw, no CPU spent
             return
@@ -1186,6 +1707,7 @@ class Overlay(QWidget):
         if self.avatar:
             self._check_work_area()
             self._sync_avatar()
+            self._step_inside_anim(now)
             # an unused, empty text box closes after a while (it used to stay up and ride along on her walks)
             if (self.input.isVisible() and not self.input.text() and now - self._input_used > INPUT_IDLE_S):
                 self._toggle_input(False)
@@ -1193,10 +1715,11 @@ class Overlay(QWidget):
                 self._place()
             if self._avatar_on:
                 self._feed_avatar(now)
-        if self._claude and self._claude.showing and now - self._claude_fed >= 1 / 20:
-            self._claude_fed = now
-            self._claude.link.set_level(self.bridge.claude_out)
-            self._claude.place(self._claude_box(), self._claude_screen())
+            elif self._room_where == "in_room" and getattr(self.avatar, "link", None) is not None:
+                self._feed_body(self.avatar.link, now)      # she's in MyNotion's room: it draws her
+            if now - self._power_at >= 30:
+                self._power_at = now
+                self._sync_power()
 
         target = STATE_COLORS.get(self.state, STATE_COLORS["thinking"])
         k = 1 - math.exp(-dt * 6)
@@ -1308,7 +1831,7 @@ class Overlay(QWidget):
     def _visible_bubbles(self):
         """Returns [(bubble, alpha)] newest last."""
         now = time.monotonic()
-        if self.hover:
+        if self._shows_history(now):
             return [(b, 1.0) for b in self.bubbles[-HOVER_HISTORY:]]
         out = []
         for b in self.bubbles[-HOVER_HISTORY:]:
@@ -1316,6 +1839,16 @@ class Overlay(QWidget):
             if a > 0:
                 out.append((b, a))
         return out
+
+    def _shows_history(self, now):
+        """Hovering brings earlier messages up only while the window is wide anyway (the orb, the text box, a card
+        or a fresh bubble). Around just her box it would mean resizing the window, and every resize of a window
+        holding WebEngine flashes on X11: hovering over her showed that flash (dropped 2026-11-23)."""
+        if not self.hover:
+            return False
+        if not self._avatar_on or self.input.isVisible() or self.card:
+            return True
+        return any(now <= b["expire"] + 0.6 for b in self.bubbles[-HOVER_HISTORY:])
 
     def _layout_bubbles(self):
         """Returns [(rect, bubble, alpha)], stacked upward from above the orb, right-aligned."""
@@ -1344,12 +1877,13 @@ class Overlay(QWidget):
 
     def _update_mask(self):
         rects = [r for r, _, _ in self._layout_bubbles()]
-        show_caption = self.hover and not self.input.isVisible()
+        show_caption = self.hover and not self.input.isVisible() and not (self._avatar_on and self._input_shaped)
         card = self.card.geometry() if self.card else None
         key = (tuple((r.x(), r.y(), r.width(), r.height()) for r in rects),
                self.input.isVisible(), show_caption,
                (card.x(), card.y(), card.width(), card.height()) if card else None, self._avatar_on,
-               self._cover.getRect() if self._cover else None)
+               self._cover.getRect() if self._cover else None,
+               (self.width(), self.height()))
         if key == self._mask_key:
             return
         self._mask_key = key
@@ -1370,7 +1904,12 @@ class Overlay(QWidget):
                 self._input_shaped = True
                 # the whole window is drawn. Not clearMask(): on this desktop that left the orb's circle in
                 # force and cut her down to it (seen 2026-11-13); a mask of the full window does lift it.
-                self.setMask(QRegion(self.rect()))
+                # Re-applying setMask() on every hover toggle flashes WebEngine under X11, so only update it
+                # when the full-window size itself changes. (A mask set once, larger than the window, made her
+                # vanish completely: seen 2026-11-23.)
+                if self._full_mask_size != self.size():
+                    self._full_mask_size = self.size()
+                    self.setMask(QRegion(self.rect()))
                 return
             self.bridge.avatar_status = "showing, but clicks beside her are blocked (XFixes missing)"
             region = QRegion(self._avatar_rect())
@@ -1380,6 +1919,7 @@ class Overlay(QWidget):
                 xshape.clear_input_rects(int(self.winId()))
                 self._input_shaped = False
             region = QRegion(self._orb_rect(), QRegion.Ellipse)
+        self._full_mask_size = None
         for box in boxes:
             region = region.united(QRegion(box))
         self.setMask(region)
@@ -1391,7 +1931,7 @@ class Overlay(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.TextAntialiasing)
         self._paint_bubbles(p)
-        if not self._avatar_on:
+        if not self._avatar_on and self._room_where != "in_room":     # (in MyNotion's room: drawn there)
             self._paint_orb(p)
         if self.hover and not self.input.isVisible():
             self._paint_caption(p)
@@ -1404,8 +1944,6 @@ class Overlay(QWidget):
             bg = QColor(BUBBLE_BG)
             border = QColor(accent)
             border.setAlpha(110 if b["role"] == "aria" else 50)
-            if b["role"] == "claude":
-                border = QColor(CLAUDE_BORDER)
             p.setPen(QPen(border, 1))
             p.setBrush(bg)
             p.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 14, 14)
@@ -1604,8 +2142,6 @@ class Overlay(QWidget):
         p.drawPath(path)
 
         self._paint_particles(p, c, col)
-        if st == "sleeping":
-            self._paint_zzz(p, c, r)
 
     def _paint_waves(self, p, c, r, col):
         p.setBrush(Qt.NoBrush)
@@ -1751,16 +2287,32 @@ class Overlay(QWidget):
                     self.avatar.link.carried(self.x(), self.y())     # she swings as she's carried
         self.setCursor(Qt.PointingHandCursor if self._in_orb(e.position()) else Qt.ArrowCursor)
 
+    def _finish_tap(self):
+        self._add_wave(0.6)
+        self._burst(14)
+        if self._shows_avatar():
+            self.avatar.link.tapped()                       # she feels the tap
+        self._toggle_input()
+
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self._drag_from is not None:
             if self._dragged:
                 self._end_drag()
+            elif self._shows_avatar() and hasattr(self.avatar, "ask_prop_click") and (
+                    self._scene_props):
+                r = self._avatar_rect()
+                pos = e.position()
+                ndc_x = ((pos.x() - r.x()) / max(1, r.width())) * 2.0 - 1.0
+                ndc_y = -(((pos.y() - r.y()) / max(1, r.height())) * 2.0 - 1.0)
+                def on_pick(res):
+                    hit = (res or {}).get("hit")
+                    if hit:
+                        self.bridge.propClicked.emit(str(hit), str(res.get("title") or ""))
+                    else:
+                        self._finish_tap()
+                self.avatar.ask_prop_click(ndc_x, ndc_y, on_pick)
             else:
-                self._add_wave(0.6)
-                self._burst(14)
-                if self._shows_avatar():
-                    self.avatar.link.tapped()                       # she feels the tap
-                self._toggle_input()
+                self._finish_tap()
             self._drag_from = None
 
     def _end_drag(self):
@@ -1785,10 +2337,10 @@ class Overlay(QWidget):
         type_act.triggered.connect(lambda: self._toggle_input(True))
         menu.addAction(type_act)
 
-        sleep_act = QAction("Go to sleep", menu)
-        sleep_act.setEnabled(bool(aria) and self.state not in ("sleeping", "booting"))
-        sleep_act.triggered.connect(lambda: aria.request_sleep())
-        menu.addAction(sleep_act)
+        stop_act = QAction("Stop listening", menu)
+        stop_act.setEnabled(bool(aria) and self.state in ("listening", "thinking", "speaking"))
+        stop_act.triggered.connect(lambda: aria.request_sleep())
+        menu.addAction(stop_act)
 
         mute_act = QAction("Unmute voice" if aria and aria.muted else "Mute voice", menu)
         mute_act.setEnabled(bool(aria))

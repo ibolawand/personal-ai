@@ -173,10 +173,12 @@ class Dictation:
                 print(f"[Dictation] cleanup changed too much ({said} → {n} words), keeping the transcript")
             cleaned = [light_tidy(p) for p in raw]
         cleaned = [p.strip() if p.strip()[-1] in ".!?:…\"')" else p.strip() + "." for p in cleaned if p.strip()]
+        if not cleaned:
+            return "You didn't say anything, so I didn't save anything."
         result = self.save("\n".join(cleaned), a["title"])
         words = sum(len(_words(p)) for p in cleaned)
         where = f"your {a['title']} note" if a["title"] else "today's note"
-        if "couldn't" in str(result).lower() or "failed" in str(result).lower():
+        if any(w in str(result).lower() for w in ("couldn't", "failed", "refused")):
             return str(result)
         return f"Saved {words} word{'s' if words != 1 else ''} to {where}."
 

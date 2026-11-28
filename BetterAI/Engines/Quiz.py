@@ -68,31 +68,37 @@ class Quiz:
     def _load(self):
         try:
             with open(STATE_FILE) as f:
-                return json.load(f)
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
         except (OSError, ValueError):
             return {}
 
-    def _save_misses(self, title, missed):
-        data = self._load()
-        misses = [m for m in data.get("misses", []) if m["q"] not in {x["q"] for x in missed}]
-        misses += [{"q": m["q"], "a": m["a"], "source": m.get("source") or title, "at": time.time()} for m in missed]
-        data["misses"] = misses[-KEEP_MISSES:]
+    def _write_state(self, data):
         try:
             os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-            with open(STATE_FILE, "w") as f:
+            tmp = f"{STATE_FILE}.tmp.{os.getpid()}"
+            with open(tmp, "w") as f:
                 json.dump(data, f)
+            os.replace(tmp, STATE_FILE)
         except OSError:
             pass
+
+    def _save_misses(self, title, missed):
+        data = self._load()
+        raw = data.get("misses", [])
+        existing = [m for m in raw if isinstance(m, dict) and "q" in m] if isinstance(raw, list) else []
+        misses = [m for m in existing if m["q"] not in {x["q"] for x in missed}]
+        misses += [{"q": m["q"], "a": m["a"], "source": m.get("source") or title, "at": time.time()} for m in missed]
+        data["misses"] = misses[-KEEP_MISSES:]
+        self._write_state(data)
 
     def _drop_misses(self, questions):
         data = self._load()
         qs = {q["q"] for q in questions}
-        data["misses"] = [m for m in data.get("misses", []) if m["q"] not in qs]
-        try:
-            with open(STATE_FILE, "w") as f:
-                json.dump(data, f)
-        except OSError:
-            pass
+        raw = data.get("misses", [])
+        existing = [m for m in raw if isinstance(m, dict) and "q" in m] if isinstance(raw, list) else []
+        data["misses"] = [m for m in existing if m["q"] not in qs]
+        self._write_state(data)
 
     # ── finding the material ──
 
@@ -177,34 +183,23 @@ Text:
 \"\"\"
 
 Reply ONLY with JSON: {{"questions": [{{"q": "question?", "a": "short answer"}}]}}"""
-        data = self._big_questions(prompt)
         try:
-            if data is None:
-                resp = ollama.chat(model=self.model, think=False, format="json", options=chat_options(temperature=0.4), keep_alive=KEEP_ALIVE,
-                                   messages=[{"role": "user", "content": prompt}])
-                data = json.loads(resp["message"]["content"])
+            resp = ollama.chat(model=self.model, think=False, format="json", options=chat_options(temperature=0.4), keep_alive=KEEP_ALIVE,
+                               messages=[{"role": "user", "content": prompt}])
+            data = json.loads(resp["message"]["content"])
         except Exception as e:
             print(f"[Quiz] question writing failed: {e}")
             return []
+        if not isinstance(data, dict):
+            return []
         out = []
-        for item in data.get("questions", []):
+        for item in data.get("questions", []) or []:
+            if not isinstance(item, dict):
+                continue
             q, a = str(item.get("q", "")).strip(), str(item.get("a", "")).strip()
             if q and a and speakable(a) and q.lower() not in {x["q"].lower() for x in out}:
                 out.append({"q": q if q.endswith("?") else q.rstrip(".") + "?", "a": a})
         return out[:count]
-
-    def _big_questions(self, prompt):
-        """The questions from the big model (Engines/BigModel.py, set by Aria), or None: then the local one writes
-        them. Judging answers stays local: it has to be quick, and it is only yes or no."""
-        big = getattr(self, "big", None)
-        raw = big.ask(prompt, "quiz") if big else None
-        if not raw:
-            return None
-        try:
-            data = json.loads(raw[raw.index("{"):raw.rindex("}") + 1])
-            return data if isinstance(data.get("questions"), list) and data["questions"] else None
-        except (ValueError, AttributeError):
-            return None
 
     def judge(self, question, expected, given):
         """(correct, short note). Checked in code when the expected words were said, else by the model."""
@@ -310,8 +305,9 @@ thing is not)? Reply ONLY with JSON: {{"correct": true or false}}"""
             self.active["hinted"] = True
             a = cur["a"]
             first = a.split()[0]
-            hint = (f"It starts with '{first[0].upper()}', {len(a.split())} word{'s' if len(a.split()) > 1 else ''}."
-                    if len(first) > 1 else f"It's {len(a.split())} words.")
+            n_words = len(a.split())
+            word_s = f"{n_words} word{'s' if n_words != 1 else ''}"
+            hint = f"It starts with '{first[0].upper()}', {word_s}." if len(first) > 1 else f"It's {word_s}."
             return f"{hint} {cur['q']}"
         if SKIP_RE.search(text):
             self.active["missed"].append(cur)

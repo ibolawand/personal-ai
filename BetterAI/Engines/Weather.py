@@ -94,13 +94,15 @@ class Weather:
     def set_home_city(self, city: str):
         try:
             place = self.geocode(city)
-        except requests.RequestException:
+        except (requests.RequestException, ValueError):
             return "I couldn't reach the weather service to look that city up."
         if not place:
             return f"I couldn't find a place called '{city}'."
         self.state["home"] = place
+        self._rain = None
         self._save()
-        return f"Got it, your city is {place['name']}, {place['country']}."
+        where = f"{place['name']}, {place['country']}" if place.get("country") else place["name"]
+        return f"Got it, your city is {where}."
 
     # ── forecast ──
 
@@ -138,19 +140,19 @@ class Weather:
     def get_weather(self, when: str = "now", city: str = ""):
         try:
             place = self.geocode(city) if city else self._home()
-        except requests.RequestException:
+        except (requests.RequestException, ValueError):
             return "I couldn't reach the weather service."
         if not place:
             return ("I don't know where you are yet. Tell me your city (set_home_city)." if not city
                     else f"I couldn't find a place called '{city}'.")
         try:
             data = self._forecast(place)
-        except requests.RequestException:
+        except (requests.RequestException, ValueError):
             return "I couldn't reach the weather service."
         w = (when or "now").lower()
-        day = 1 if "tomorrow" in w else 2 if "day after" in w else 0
+        day = 2 if ("day after" in w or "overmorrow" in w) else 1 if "tomorrow" in w else 0
         d = data["daily"]
-        rain = d["precipitation_probability_max"][day]
+        rain = d["precipitation_probability_max"][day] or 0
         line = (f"{describe(d['weather_code'][day])}, {round(d['temperature_2m_min'][day])} to "
                 f"{round(d['temperature_2m_max'][day])} degrees, {rain}% chance of rain")
         where = place["name"]

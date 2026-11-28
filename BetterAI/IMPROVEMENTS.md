@@ -36,7 +36,7 @@ real model where it matters) and committed separately. The full feature overview
 
 - **Spotify likes and playlists** ("like this song", "add to my study playlist"): need extra Spotify permissions,
   so you'd have to log in to Spotify again once.
-- **Search in MyNotion**: the sidebar is where it belongs, and you have uncommitted work there I didn't want to touch.
+- **Search in MyNotion**: done (Ctrl+P in MyNotion's sidebar).
 - **German**: Whisper could understand it, but Kokoro has no German voice, so Aria would answer in English.
 - **Pushing to GitHub**: blocked for me. Run `git push origin main` in both repos when you want it online.
 - **The new shortcut** (Ctrl+Alt+N): run `./install_desktop.sh` once to register it.
@@ -191,3 +191,55 @@ commands passed again: `.venv/bin/python -m pytest -q` and `node --test ui/avata
 Visual checks used scripted inputs, not a live microphone or music source.
 Aria was restarted and verified afterwards: PID 245509, started 2026-11-20 03:18:47 local time;
 the fresh log confirms Kokoro ready, 106 tools and MyNotion's app bridge, with no startup traceback.
+
+## Round 8 refinement pass (2026-11-22)
+
+Audited and hardened existing non-avatar features across reminders, MyNotion, memory sync, Spotify, Arduino LEDs,
+Home Assistant, laptop/files/web, mail, WebUntis, Telegram, weather, calculator, focus, study/quiz/dictation,
+emotion, TTS/STT, camera awareness, BigModel/duet and tool routing (all pinned in `tests/test_round8_fixes.py`).
+
+Key fixes:
+- **Arduino LED deadlock:** switched `ArduinoLEDController._lock` to `RLock` (serial write errors used to deadlock in `_mark_disconnected`), clamped RGB and validated effect names.
+- **Reminders & Undo:** one-off weekday reminders (`day="monday"`) no longer turn into weekly repeats; zero/negative/non-numeric durations and snoozing a `focusbreak` are refused; `cancel_reminder`, `snooze_reminder` and `mail_todo` now record Undo snapshots.
+- **MyNotion & Recall:** `restore_note` uses `past_day` (so past weekdays and `"3 days ago"` find older backups instead of clamping to today); leap-day `"29 feb"` works in `parse_day`/`past_day`; multi-weekday all-day events omit the 15-min reminder and keep clash warnings; `move_event` requires a new date or time; `MemoryNote.forget`/`clean_up` sync user edits first.
+- **Weather & Calc:** `"day after tomorrow"` is checked before `"tomorrow"`, null precipitation and missing country are handled, and `set_home_city` clears the rain cache; `Calc` only turns `x` between numbers into `*`, handles `OverflowError`/empty input, rejects `bool`, and accepts comma decimals in `split_bill`.
+- **Tool routing & phone mode:** `ToolEngine.schemas` respects `phone()` mode and unplugged Arduino so fallback retries never leak desktop/LED tools; German music words (`musik`, `klavier*`, `lied*`) route the music group; `ASKS_FACT_RE` matches maths expressions (so `"what's 17% of 2340"` is no longer blocked as small talk); unknown phone charging state omits `"and not charging"`.
+- **Mail, Untis, Telegram, Spotify, Laptop/Files/Web:** string booleans (`"false"`) work in `read_mail`/`mark_mail_read`; empty recipient/search/gist and LLM `"Error: ..."` drafts are rejected; `Untis` and `HomeAssistantController` read env vars at init (and `main.py` loads `Engines/.env` before imports); `Untis.upcoming_tests` excludes past exams; `Telegram` checks `ok: false` and HTTP errors; `Spotify` wraps all controls in `@friendly_errors`, filters `None` playlist/track entries, clamps volume, and handles ads (`item=None`); `LaptopEngine` validates volume numbers, handles `None` volume, unescapes colons in SSIDs, and tolerates already-closed windows.
+- **Camera, Voice, Emotion, Study, Duet:** `learn_my_face` respects camera-off/school hours; `_on_unknown_user` clears `_gone_since`; `CameraSense.camera_note` omits `"just came back"` if out of view again; `AriaVision` picks the largest face consistently; `EmotionEngine` uses whole-word matching (no false hits on `"whatever"` or `"shut down"`); `voice_engine._say_date` validates month/day; `STTEngine.has_voice` guards empty audio; `Quiz` tolerates non-dict items and fixes `"1 word."`; `Dictation` refuses to save empty filler-only transcripts; `DuetCoordinator` remembers lines when Claude stops on round 2+; `BeatReader._close` reaps `parec` and `Aria.shutdown` stops `beat`.
+
+## Round 9 daily-use reliability & speed pass (2026-11-22)
+
+Targeted the eight daily-use issues measured from Aria's local diagnostics over 14 days (pinned in `tests/test_round9_fixes.py`):
+
+- **Voice reply speed (target < 2.5 s typical):**
+  - Adaptive end-of-speech waiting (`adaptive_silence_s` in `speech_to_text.py`): crisp 0.5–2.5 s utterances end after `0.75 s` of silence instead of a fixed `1.2 s` (-0.45 s), while brief starts (`<0.5 s` -> `0.95 s`), mid-sentence pauses, long utterances and dictation (`2.2 s`) keep full breathing room; actual waited silence is logged in `Diagnostics.timing`.
+  - Early first-clause streaming (`SentenceStreamer` in `main.py` emits a safe ≥22-char / ≥4-word opening clause on `,`/`;`/`—`/`:` while the LLM is still streaming, without breaking `CHAT_SENTENCES`, offers, repeats or retries; single-sentence replies also flush before bubble output) plus `FIRST_CHUNK_MIN = 36` in `Engines/voice_engine.py`, `torch.inference_mode()`, tuned Kokoro CPU threads (`6` on 12+-thread CPUs: ~20% faster in local benchmark, `0.37 s` for a 24-char clause vs `0.83–1.64 s` for full sentences), cached Butterworth polish filters, and skipping redundant `detect_language` when addressed by name. `Diagnostics.timing` / `report` now also record `tts_first` ("first voice").
+- **False wake-ups:** raised `hey Aria` default verified threshold (`0.5 -> 0.65`) and `HEARD_NOTHING_WAKE` (`0.6 -> 0.78`), added a cheap pre-Whisper CPU gate (`passes_pre_gate` + `peak_window_rms` in `wakeworddetector.py`) requiring either a strong peak (`>= 0.85`) or `>= 2` elevated 80 ms frames plus real speech energy (`>= 0.006`), added a `1.5 s` post-reject cooldown, and required `>= 3` voiced Silero VAD frames (~96 ms) in `STTEngine.has_voice`.
+- **GPU memory & STT recovery:** switched Whisper CUDA default from `int8_float16` to lighter `int8` (`STT_COMPUTE_TYPE`, with automatic fallback) and lowered `beam_size` to `2` (`1` for wake checks). On CUDA OOM, STT clears cache and uses CPU for a `60 s` cooldown before retrying GPU; on a lost GPU, STT moves to CPU and automatically reloads onto GPU after `300 s` once `>= 1200 MB` free VRAM is available.
+- **Test prep `JSONDecodeError`:** added a thread lock (`RLock`) to `Engines/Untis.py`, cleared stale redirect cookies (`_reset_session`) before every login/retry, set `Accept: application/json`, retried `_rpc` once on non-JSON HTML responses, validated JSON object shapes, made `TestPrep.set_notebook` and `Quiz` state writes atomic (`os.replace`), and guarded non-dict `quiz.json` payloads.
+- **Wasted all-tools retries & routing:** added `looks_like_missing_tool` / `is_banter_or_nature` in `main.py` so banter, idioms ("I can't blame you"), second-person "you can't", and questions about Aria's feelings/nature ("how can I make you hate me") never trigger a 110-tool retry; expanded `ToolEngine.GROUPS` regexes (English & German) for real misses (`brightness`, `copy`, `grams`, `cm`, `put on`, `bring up`, `ram`, `connected`, `self check`, `text me`, etc.).
+- **Hearing:** weighted multi-segment Whisper confidence by word count (geometric mean) instead of taking `min(probs)` so one trailing word doesn't trigger "did you say…?", tuned `LOW_CONFIDENCE` (`0.45 -> 0.40`), `OTHER_LANGUAGE_P` (`0.80 -> 0.85`), `QUIET_RATIO` (`0.40 -> 0.35`), and fixed `Aria._not_for_me` so an inactive/paused or never-seen camera never reports `nobody at the desk`.
+- **Slow tools:** `LaptopEngine.open_app` reads `_windows()` once instead of twice, caches Mint menu `.desktop` entries for `300 s`, and accepts comma-separated multi-app calls (`open_app` prompt updated to batch apps in one turn); `ScreenEngine` shrinks screenshots to `1024 px` (`768 px` for the wide overview when paired with a `1024 px` close-up), caches `_model_available`, and `vision_chat` caps output at `num_predict=160`; voice turns speak a short acknowledgement (`slow_tool_ack`) before `write_note`, `organize_note`, `edit_note` and `look_at_screen` start.
+- **Spotify `play_genre` connection reset:** `Controller/Spotify_controll.py` `@friendly_errors` retries once on transient connection resets, timeouts and 5xx errors before returning a friendly spoken message.
+- **Verification:** full fast pytest suite (with 43 new tests in `tests/test_round9_fixes.py`) and 257/257 avatar Node tests pass; real-model checks (`pytest -m model`): 57/59 passed (all new routing phrases and `"how can I make you hate me"` passed; 2 pre-existing/non-deterministic failures: `_steered` summary recording `organize_note` in `used`, and a stray unmatched `*` in `“oki :(*”`).
+
+## Aria in MyNotion's room (2026-11-25)
+
+Gemini's integration drew nothing in the room: MyNotion polled Aria every 4.5 s with flat screen lines ("the shelf
+top is at y=260") and the desktop overlay stood on them, with its own camera and light, no depth, no shadow, gone
+when MyNotion lost focus. Replaced (plan: `docs/superpowers/plans/2026-11-25-aria-in-mynotion-room.md`):
+- MyNotion draws her body itself, from the same code as the overlay (hosted mode, `ui/avatar/host.mjs`); her pose
+  code runs in the stage's own unscaled frame each step (it broke on a scaled stage: arms in a T-pose).
+- A kept-open push connection replaces the poll; room actions arrive at once.
+- `ui/room_handover.py` decides when she steps in and out; the overlay's app-surface seats (`_app_scene`) are gone.
+- Open: she hops between levels (no climbing clip yet); with a book open she's on the desktop, not beside it;
+  books don't react to her yet; other apps (Part 2) and light matching (Part 3) have their own plans to come.
+
+## Aria inside other apps (2026-11-25)
+
+Part 2 (plan: `docs/superpowers/plans/2026-11-25-aria-inside-other-apps.md`): she goes into the app in front, small,
+on its own content (accessibility tree, kinds and rects only). Open:
+- she pops in and out (no climbing-in animation yet);
+- a scroll of more than 150 px between two scans looks like her ledge vanished (she hops);
+- Chrome/Electron apps need a restart once to report their layout;
+- light matching (Part 3) is still to come.

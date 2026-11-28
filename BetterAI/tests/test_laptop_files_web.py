@@ -57,6 +57,23 @@ def test_open_app_launches_menu_entries(menu, monkeypatch):
     assert "couldn't find" in lp.open_app("gimp")
 
 
+@pytest.mark.parametrize("site,expected", [
+    ("localhost:5173", "http://localhost:5173"),
+    ("http://localhost:3000/app", "http://localhost:3000/app"),
+    ("https://localhost:8443", "https://localhost:8443"),
+    ("127.0.0.1:8080/status", "http://127.0.0.1:8080/status"),
+    ("example.com:8080/docs", "https://example.com:8080/docs"),
+    ("file:///etc/passwd", "https://www.google.com/search?q=file%3A%2F%2F%2Fetc%2Fpasswd"),
+])
+def test_open_website_supports_localhost_and_blocks_non_http_schemes(monkeypatch, site, expected):
+    launched = []
+    monkeypatch.setattr(L, "_launch", launched.append)
+    lp = L.LaptopEngine(None)
+    out = lp.open_website(site)
+    assert launched == [["xdg-open", expected]]
+    assert expected in out
+
+
 # ── files ──
 
 @pytest.fixture

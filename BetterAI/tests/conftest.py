@@ -165,9 +165,9 @@ def aria(notion):
     a.arduino = None
     a.emotions = types.SimpleNamespace(process=lambda t: None, get_mood_label=lambda: "neutral")
     a.memory = types.SimpleNamespace(log_mood=lambda m: None, save_message=lambda r, c: None,
-                                     load_history=lambda limit=6: [])
+                                     load_history=lambda limit=6, within_hours=None: [])
     a.confirm = Confirmer()
-    a._recent = deque(maxlen=6)
+    a._recent = deque(maxlen=12)
     a._session_convo = []
     a.session_msgs = 0
     a._pending_state = None
@@ -189,3 +189,22 @@ def aria(notion):
             return f"I'll remind you to {text} later."
     a.reminders = _Rem()
     return a
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_qt_after_test():
+    """Qt tests share one QApplication; leaving their top-level widgets alive until interpreter exit makes
+    QtWebEngine/Qt tear down widgets after the event loop has gone and segfaults pytest (exit 139). Close and
+    delete them while the application is still healthy."""
+    yield
+    try:
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is None:
+            return
+        for widget in list(app.topLevelWidgets()):
+            widget.close()
+            widget.deleteLater()
+        app.processEvents()
+    except Exception:
+        pass

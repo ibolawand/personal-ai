@@ -18,6 +18,8 @@ A step's JavaScript can also measure: push onto window.ariaLog and it is printed
 
 Calls: window.aria.setState("listening|thinking|speaking|idle"), setLevel(mic, out), lookAt(x, y), setProps([...]),
 emote("curious|uncertain|focused|amused") (a brief expression and mannerism),
+setBodyMood("sad|happy|excited|amused|shy|curious|thinking|angry|sleepy", strength, seconds, base) (what she is
+saying, as Engines/VoiceStyle.py sends it; base=true is the slow overall mood),
 wave(), hop(), act("trip" (across the screen; the window goes along) | "perch" | "hopDown" | "stroll" | "strollPeek" | "sit:1" | "stand" | a fidget like "curious:-1"),
 tune({bone: [x, y, z, twist]}) to pin bones while fitting a pose (tune() lets go; hands: {left: {curl: [4], spread,
 thumb}} pins a hand's shape), closeUp(x, y, height, yaw) so the shots her page draws (ARIA_LOOK_SNAPSHOT=1) show only
@@ -52,9 +54,11 @@ def main(argv):
         path, args = "", args[1:]
     elif args[0] == "--model":
         path, args = args[1], args[2:]
-    seat_at = None
+    seat_at, size = None, None
     if args and args[0] == "--seat":                # a plain window at X,Y,W,H for her to sit on
         seat_at, args = ("max" if args[1] == "max" else [int(v) for v in args[1].split(",")]), args[2:]
+    if args and args[0] == "--size":                # the Avatar size setting (1.0 = the base box)
+        size, args = float(args[1]), args[2:]
     steps = [a.rsplit("|", 2) for a in args]
     os.makedirs(out, exist_ok=True)
 
@@ -72,9 +76,11 @@ def main(argv):
     win = QWidget(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
     win.setStyleSheet("background: #4a5568")
     view = avatar_view.make_view(win, path)
-    w, h = view.box
     screen = QGuiApplication.primaryScreen()
     area = screen.availableGeometry()
+    if size:
+        view.box = avatar_view.scaled_box(size, getattr(view, "base_box", view.box), (area.width(), area.height()))
+    w, h = view.box
     win.setGeometry(area.right() - w - 60, area.bottom() - h - 60, w, h)
     view.setGeometry(0, 0, w, h)
     view.show()
@@ -159,10 +165,10 @@ def main(argv):
         wins = {w.id: w for w in open_windows(own=int(win.winId()))}
         out_ = [{"x": (s.left + s.right) // 2 - box.center().x(), "half": (s.right - s.left) // 2, "y": s.top - box.bottom(),
                  "corners": [e for e, at, edge in ((-1, s.left, wins[s.id].left), (1, s.right, wins[s.id].right))
-                             if abs(at - edge) <= 2] if s.id in wins else []}
+                             if abs(at - edge) <= 2] if s.id in wins else [], "id": s.id}
                 for s in free]
         from ui.desktop_windows import any_maximized
-        if travel.done and box_at[1] == floor[0] and any_maximized(own=int(win.winId())):   # the panel, as the overlay
+        if travel.done and box_at[1] == floor[0] and (box.bottom() >= area.bottom() - 4 or any_maximized(own=int(win.winId()))):   # the panel, as the overlay
             out_.append({"x": 0, "half": area.width(), "y": area.bottom() + 1 - box.bottom() - 1, "low": 1})
         view.link.set_seats(out_, floor[0] - box_at[1])
         # where she could hide, and the cut-out while she's behind a window (as ui/overlay.py does)

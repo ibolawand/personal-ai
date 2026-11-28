@@ -12,7 +12,8 @@ CASES = MAIL_DIR / "filter-cases.json"
 
 
 @pytest.mark.skipif(not CASES.exists(), reason="MyNotion isn't next to personal-ai")
-@pytest.mark.parametrize("case", json.loads(CASES.read_text()) if CASES.exists() else [], ids=lambda c: c["name"])
+@pytest.mark.parametrize("case", json.loads(CASES.read_text()) if CASES.exists() else [],
+                         ids=lambda c: c["name"] if isinstance(c, dict) else str(c))
 def test_shared_cases(case):
     assert filter_reason(case["headers"], case["from"], set(case.get("alwaysShow", []))) == case["expect"]
 

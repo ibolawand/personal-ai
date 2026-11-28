@@ -37,12 +37,12 @@ def test_no_self_wake_in_school_idle_busy_or_unknown_idle():
     assert not may_self_wake(D, over=True, idle_s=None, busy=False, **kw)  # can't tell
 
 
-def test_doze_after_ten_idle_minutes_a_lesson_or_quiet_hours():
+def test_never_dozes_regardless_of_idle_lesson_or_quiet_hours():
     assert not should_doze(599, over=True, busy_quiet=False)
-    assert should_doze(600, over=True, busy_quiet=False)
-    assert should_doze(5, over=False, busy_quiet=False)
-    assert should_doze(5, over=True, busy_quiet=True)
-    assert should_doze(None, over=True, busy_quiet=False)
+    assert not should_doze(600, over=True, busy_quiet=False)
+    assert not should_doze(5, over=False, busy_quiet=False)
+    assert not should_doze(5, over=True, busy_quiet=True)
+    assert not should_doze(None, over=True, busy_quiet=False)
 
 
 from Engines.Companion import app_kind, Reactions, LINES, wake_line  # noqa: E402
@@ -60,10 +60,10 @@ def test_app_kinds():
 
 def test_reaction_rules():
     r = Reactions()
-    assert r.pick("code", 0, in_app_s=30) == (None, None)            # just switched: wait
+    assert r.pick("code", 0, in_app_s=10) == (None, None)            # just switched: wait
     g, line = r.pick("code", 100, in_app_s=100)
     assert g == "think" and line in LINES["code"]
-    assert r.pick("code", 200, in_app_s=200) == (None, None)          # body cooldown
+    assert r.pick("code", 150, in_app_s=150) == (None, None)          # body cooldown (90 s)
     g, line = r.pick("video", 100 + 6 * 60, in_app_s=90)
     assert g and line is None                                         # body ok, line still cooling down
     _, line = r.pick("video", 100 + 31 * 60, in_app_s=90)
@@ -114,8 +114,7 @@ class FakeAria:
         self._sleep_request = threading.Event()
         self._wake_event = threading.Event()
 
-    def speak(self, text):
-        raise AssertionError(f"companion must never speak: {text!r}")
+    spoken = None                                   # the world fixture records what she says out loud
 
 
 class FakeUI:
@@ -125,6 +124,7 @@ class FakeUI:
     def set_state(self, s): self.log.append(("state", s))
     def message(self, role, text): self.log.append(("message", role, text))
     def avatar_act(self, name): self.log.append(("act", name))
+    def avatar_visit(self, wid): self.log.append(("visit", wid))
     def glance(self, x, y, s): self.log.append(("glance", x, y))
     def set_mic_open(self, on): self.log.append(("mic", on))
     def set_test(self, card): self.tests.append(card)       # data for the card, kept apart from what she shows
@@ -152,9 +152,13 @@ def world():
                     fullscreen=lambda: w.flags["fullscreen"], on_call=lambda: w.flags["on_call"],
                     locked=lambda: w.flags["locked"], quiet=lambda: w.flags["quiet"],
                     school_span=lambda: w.span, tests=lambda: [c for c in (w.test, *w.more) if c],
-                    rain_soon=lambda: w.rain)
+                    rain_soon=lambda: w.rain, active_id=lambda: w.wid)
+    w.wid = 101                                     # the X id of the window in front
     w.aria, w.ui = FakeAria(), FakeUI()
     w.c = Companion(w.aria, w.ui, probes, clock=lambda: w.t, now=lambda: w.now)
+    w.c._run = lambda fn: fn()
+    w.aria.spoken = []                              # she says her lines out loud (Aria.speak shows the bubble too)
+    w.aria.speak = lambda text: (w.aria.spoken.append(text), w.ui.message("aria", text))[0]
 
     def step(seconds=3, **change):
         for k, v in change.items():
@@ -166,42 +170,42 @@ def world():
     return w
 
 
-def test_wakes_quietly_after_school_with_a_line(world):
+def test_wakes_after_school_and_says_her_line_out_loud(world):
     world.step()
-    assert world.ui.of("state") == [("state", "companion")]
+    assert set(world.ui.of("state")) == {("state", "companion")}     # (again after speaking: her voice sets "speaking")
     [(_, role, line)] = world.ui.of("message")
     assert role == "aria" and "Maths" in line
+    assert world.aria.spoken == [line]              # spoken, not only a bubble
     assert world.ui.of("act") == []                 # the overlay waves by itself when she appears
 
 
-def test_no_wake_during_a_lesson_or_when_busy(world):
+def test_stays_in_companion_during_a_lesson_or_when_busy_without_greeting(world):
     world.step(span=(755, 1600))
-    assert world.ui.log == []
+    assert world.ui.of("state") == [("state", "companion")]
+    assert world.ui.of("message") == []
     world.span = (755, 1325)
     for flag in world.flags:
         world.flags[flag] = True
         world.step()
         world.flags[flag] = False
-    assert world.ui.log == []
+    assert ("state", "sleeping") not in world.ui.of("state")
+    assert world.ui.of("message") == []
 
 
-def test_no_wake_while_not_using_the_laptop(world):
+def test_stays_in_companion_while_idle_without_greeting(world):
     world.step(idle=ACTIVE_S + 5)
-    assert world.ui.log == []
+    assert world.ui.of("state") == [("state", "companion")]
+    assert world.ui.of("message") == []
 
 
-def test_dozes_after_ten_idle_minutes(world):
+def test_never_dozes_after_idle_or_during_afternoon_lesson(world):
     world.step()
     world.step(idle=599)
     assert world.ui.of("state")[-1] == ("state", "companion")
     world.step(idle=600)
-    assert world.ui.of("state")[-1] == ("state", "sleeping")
-
-
-def test_dozes_when_an_afternoon_lesson_starts(world):
-    world.step()
-    world.step(span=(755, 1700))
-    assert world.ui.of("state")[-1] == ("state", "sleeping")
+    assert world.ui.of("state")[-1] == ("state", "companion")
+    world.step(span=(755, 1700), idle=2)
+    assert ("state", "sleeping") not in world.ui.of("state")
 
 
 def test_returns_after_a_conversation_without_a_line_or_a_fade(world):
@@ -226,65 +230,36 @@ def test_a_conversation_after_school_counts_as_the_greeting(world):
     assert world.ui.of("message") == []
 
 
-def test_a_wake_nobody_saw_does_not_use_up_the_greeting(world):
-    """Review I4: a reminder woke her while the user was away; when they come back she still greets them."""
+def test_returns_as_companion_even_after_idle_or_fullscreen(world):
+    world.step()
     world.aria.awake = True
     world.step(idle=900)
     world.aria.awake = False
-    assert world.c.after_conversation() is False and not world.c.on
-    world.step(idle=900)
-    world.step(idle=1)
-    assert world.ui.of("state")[-1] == ("state", "companion") and len(world.ui.of("message")) == 1
-
-
-def test_a_conversation_you_took_part_in_keeps_her_on_screen_while_you_read(world):
-    """She fell back to the orb a minute after her reply: reading it, you hadn't touched the mouse for 10 s, so the
-    "nobody saw that wake" rule sent her away. Talking to her means you saw her."""
-    world.aria.awake = True
-    world.step(idle=60)
-    world.aria.awake = False
-    assert world.c.after_conversation(talked=True) is True and world.c.on
-    world.step(idle=61)
-    assert world.c.on and ("state", "sleeping") not in world.ui.of("state")
-
-
-def test_no_return_after_a_conversation_when_school_starts_or_busy(world):
-    world.step()
-    world.aria.awake = True
-    world.step()
-    world.aria.awake = False
+    assert world.c.after_conversation() is True and world.c.on
     world.flags["fullscreen"] = True
-    assert world.c.after_conversation() is False and not world.c.on
+    assert world.c.after_conversation() is True and world.c.on
+    assert ("state", "sleeping") not in world.ui.of("state")
 
 
 def test_only_one_greeting_a_day_unless_away_two_hours(world):
     world.step()
-    world.step(idle=600)                            # dozes
+    assert len(world.ui.of("message")) == 1
+    world.step(idle=600)                            # stays companion without repeating greeting
     world.step(idle=2)
-    assert world.ui.of("state")[-1] == ("state", "sleeping")
+    assert ("state", "sleeping") not in world.ui.of("state")
+    assert len(world.ui.of("message")) == 1
     world.step(seconds=AWAY_S, idle=AWAY_S)
     world.step(idle=1)
     assert world.ui.of("state")[-1] == ("state", "companion") and len(world.ui.of("message")) == 2
 
 
-def test_dismissed_stays_off_until_two_hours_away(world):
-    world.step()
-    world.c.dismissed()
-    world.ui.set_state("sleeping")
-    world.step(seconds=4 * 3600, idle=2)            # later that day, using the laptop: still off
-    assert world.ui.of("state")[-1] == ("state", "sleeping")
-    world.step(seconds=AWAY_S, idle=AWAY_S)
-    world.step(idle=1)
-    assert world.ui.of("state")[-1] == ("state", "companion")
-
-
-def test_the_menus_go_to_sleep_ends_companion_and_counts_as_dismissed(world):
+def test_stop_listening_request_does_not_sleep_companion(world):
     world.step()
     world.aria._sleep_request.set()
     world.step()
-    assert world.ui.of("state")[-1] == ("state", "sleeping") and not world.aria._sleep_request.is_set()
+    assert world.ui.of("state")[-1] == ("state", "companion") and not world.aria._sleep_request.is_set()
     world.step(seconds=600, idle=2)
-    assert world.ui.of("state")[-1] == ("state", "sleeping")
+    assert world.ui.of("state")[-1] == ("state", "companion")
 
 
 def test_reacts_to_the_app_with_gesture_glance_and_line(world):
@@ -315,7 +290,8 @@ def test_probe_failures_never_crash(world):
                  "school_span", "tests", "rain_soon"):
         setattr(world.c.probes, name, boom)
     world.step()
-    assert world.ui.log == []
+    assert world.ui.of("state") == [("state", "companion")]
+    assert world.ui.of("message") == [] and world.ui.of("act") == []
 
 
 def test_voice_mode_never_opens_the_mic_or_wakes_her(world):
@@ -333,15 +309,15 @@ def test_switched_off_in_env_she_never_wakes_but_the_card_still_gets_its_test(wo
     assert world.ui.log == [] and world.ui.tests == [{"subject": "Maths", "when": "Thursday"}]
 
 
-def test_go_to_sleep_by_the_user_dismisses_the_companion(aria):
-    told = []
-    aria.companion = type("C", (), {"dismissed": lambda self: told.append("off"),
-                                    "after_conversation": lambda self, **_: False})()
+def test_go_to_sleep_stays_in_companion_and_never_sets_sleeping(aria):
+    shown = []
+    aria.ui.set_state = shown.append
     aria._sleep_request = threading.Event()
+    aria.companion = type("C", (), {"after_conversation": lambda self, **_: True, "on": True})()
     aria._go_to_sleep()
-    assert told == []                               # dozing off after a quiet minute: she comes back as companion
+    assert shown[-1] == "companion" and "sleeping" not in shown
     aria._go_to_sleep(by_user=True)
-    assert told == ["off"]
+    assert shown[-1] == "companion" and "sleeping" not in shown
 
 
 def test_a_phone_message_during_companion_keeps_her_on_screen(aria, monkeypatch):
@@ -358,31 +334,14 @@ def test_a_phone_message_during_companion_keeps_her_on_screen(aria, monkeypatch)
     assert shown[-1] == "companion"
 
 
-def test_go_to_sleep_lands_on_the_companion_when_she_stays(aria):
+def test_stop_listening_while_standby_leaves_no_stale_request(aria):
     shown = []
     aria.ui.set_state = shown.append
     aria._sleep_request = threading.Event()
-    aria.companion = type("C", (), {"after_conversation": lambda self, **_: True, "dismissed": lambda self: None,
-                                    "on": True})()
-    aria._go_to_sleep()
-    assert shown[-1] == "companion" and "sleeping" not in shown
-    aria._go_to_sleep(by_user=True)
-    assert shown[-1] == "sleeping"
-
-
-def test_menu_sleep_while_asleep_leaves_no_stale_request(aria):
-    """Review M6 (re-graded): a "go to sleep" click while Aria sleeps must not end her next real wake at once;
-    with only the companion up it sends the companion to sleep instead."""
-    shown, told = [], []
-    aria.ui.set_state = shown.append
-    aria._sleep_request = threading.Event()
     aria.awake = False
-    aria.companion = type("C", (), {"on": True, "dismissed": lambda self: told.append("off")})()
+    aria.companion = type("C", (), {"on": True})()
     aria.request_sleep()
-    assert not aria._sleep_request.is_set() and told == ["off"] and shown[-1] == "sleeping"
-    aria.companion.on = False
-    aria.request_sleep()
-    assert not aria._sleep_request.is_set()
+    assert not aria._sleep_request.is_set() and "sleeping" not in shown
     aria.awake = True
     aria.request_sleep()
     assert aria._sleep_request.is_set()
@@ -587,3 +546,86 @@ def test_aria_writes_openers_with_the_local_model_and_remembers_them(aria):
     aria._recent.clear()
     aria.remember_said("had lunch yet?")
     assert aria._history()[-1] == {"role": "assistant", "content": "had lunch yet?"}
+
+
+def test_she_goes_over_to_the_app_you_switch_to(world):
+    from Engines.Companion import VISIT_SETTLE_S, VISIT_EVERY_S
+    world.step()                                    # wakes (VS Code in front)
+    world.step(3)                                   # (she notices the app)
+    world.step(VISIT_SETTLE_S)
+    assert world.ui.of("visit") == [("visit", 101)]
+    world.step(3); world.step(3)
+    assert world.ui.of("visit") == [("visit", 101)], "once per window"
+    # a quick switch to another app and straight back: she doesn't run back and forth
+    world.step(3, window=("firefox", "news - Mozilla Firefox"), wid=202)
+    world.step(VISIT_SETTLE_S)
+    world.step(3)
+    assert world.ui.of("visit") == [("visit", 101)], "not again within VISIT_EVERY_S"
+    world.step(VISIT_EVERY_S)
+    assert world.ui.of("visit")[-1] == ("visit", 202)
+
+
+def test_no_visit_during_a_call_or_in_a_game(world):
+    from Engines.Companion import VISIT_SETTLE_S
+    world.step()
+    world.step(3, window=("zoom", "Zoom Meeting"), wid=303)
+    world.step(VISIT_SETTLE_S + 30)
+    assert ("visit", 303) not in world.ui.of("visit")
+
+
+def test_companion_emits_body_mood_when_supported(world):
+    moods = []
+    world.ui.set_body_mood = lambda name, strength, seconds, base=False: moods.append((name, strength, seconds, base))
+    world.step()                                    # wakes with happy mood
+    assert moods and moods[0][0] == "happy"
+    world.step(3, window=("vlc", "Anime Ep 1 - VLC"), wid=404)
+    world.step(25)
+    assert any(m[0] == "curious" for m in moods)
+    world.now = world.now.replace(hour=23)
+    world.step(3, window=("code", "main.py - Visual Studio Code"), wid=405)
+    world.step(100)
+    assert moods[-1][0] == "sleepy"
+
+
+def test_companion_pushes_mynotion_books_and_clears_on_app_switch(world):
+    props_log = []
+    world.ui.set_scene_props = lambda props: props_log.append(list(props))
+    books = [{"id": "note-1", "kind": "book", "title": "Algebra", "color": 0xE67E66}]
+    world.c.probes.app_context = lambda: {
+        "kind": "mynotion",
+        "books": books,
+        "note": {"title": "Algebra", "has_table": True, "unchecked": 0},
+    }
+    world.step()
+    world.step(3, window=("mynotion", "MyNotion — Algebra"), wid=505)
+    assert props_log == [books]
+    # Switching away clears props back to []
+    world.step(3, window=("code", "main.py - Visual Studio Code"), wid=506)
+    assert props_log[-1] == []
+
+
+def test_companion_emits_silent_mynotion_room_actions_without_audio(world):
+    from Engines.Companion import ROOM_ACT_EVERY_S
+    room_events = []
+    room_state = {"view": "shelf", "lampOn": True, "fanned": False}
+    world.c.probes.on_room = lambda ev: room_events.append(dict(ev))
+    world.c.probes.room_state = lambda: room_state
+    world.c.probes.app_context = lambda: {"kind": "mynotion", "books": [], "note": None}
+
+    world.step()
+    world.step(3, window=("mynotion", "MyNotion"), wid=505)
+    assert room_events == []
+
+    # After cooldown while looking at MyNotion, emits a silent action (never piano or radio)
+    world.step(ROOM_ACT_EVERY_S + 5)
+    assert room_events
+    assert all(ev["type"] in ("pet_cat", "lamp", "fan_aria", "say") for ev in room_events)
+    assert all(ev["type"] not in ("piano", "radio") for ev in room_events)
+
+    # Evenings when lampOn is explicitly False -> lamp turns on once, never spammed repeatedly
+    room_events.clear()
+    room_state["lampOn"] = False
+    world.now = world.now.replace(hour=19)
+    world.step(ROOM_ACT_EVERY_S + 5)
+    lamp_ons = [ev for ev in room_events if ev.get("type") == "lamp" and ev.get("on") is True]
+    assert len(lamp_ons) <= 1

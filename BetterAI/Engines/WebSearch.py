@@ -70,10 +70,10 @@ class _TextExtractor(HTMLParser):
 
 def page_text(url: str) -> str:
     try:
-        r = requests.get(url, headers=UA, timeout=TIMEOUT, stream=True)
-        if r.status_code != 200 or "html" not in r.headers.get("content-type", ""):
-            return ""
-        raw = r.raw.read(1_000_000, decode_content=True).decode(r.encoding or "utf-8", errors="ignore")
+        with requests.get(url, headers=UA, timeout=TIMEOUT, stream=True) as r:
+            if r.status_code != 200 or "html" not in r.headers.get("content-type", ""):
+                return ""
+            raw = r.raw.read(1_000_000, decode_content=True).decode(r.encoding or "utf-8", errors="ignore")
     except Exception:
         return ""
     p = _TextExtractor()

@@ -386,6 +386,7 @@ class MailEngine:
 
     def read_mail(self, which: str = "latest", full: bool = False) -> str:
         """Reads one email aloud (a summary first when it's long)."""
+        full = str(full).lower() not in ("false", "0", "no", "none", "")
         rows, question = self._find(which)
         if question:
             return question
@@ -410,12 +411,17 @@ class MailEngine:
 
     def search_mail(self, query: str) -> str:
         q = (query or "").strip().lower()
+        if not q:
+            return "What should I search your mail for?"
         hits = [r for r in self._rows(limit=500)
                 if q in " ".join([r["subject"] or "", r["body_text"] or "", r["from_name"] or "", r["from_addr"] or ""]).lower()]
         if not hits:
             return f"No email mentions {query}."
-        said = [f"from {r['from_name']} about {r['subject']} ({datetime.fromisoformat(r['date'].replace('Z', '+00:00')).astimezone().strftime('%-d %b')})"
-                for r in hits[:3]]
+        said = []
+        for r in hits[:3]:
+            dt_ = _parse_iso(r["date"])
+            when = f" ({dt_.astimezone().strftime('%-d %b')})" if dt_ else ""
+            said.append(f"from {r['from_name']} about {r['subject']}{when}")
         self.current = hits[0]["id"]
         count = NUMBERS[len(hits)].lower() if len(hits) < len(NUMBERS) else str(len(hits))
         return f"Found {count}: " + "; ".join(said) + ("." if len(hits) <= 3 else f"; and {len(hits) - 3} more.")
@@ -423,6 +429,8 @@ class MailEngine:
     # ── writing ───────────────────────────────────────────────────────────────
 
     def _write(self, to_name: str, gist: str, original: dict | None = None) -> str:
+        if not self.llm:
+            return ""
         context = (f"\n\nThe email you're answering, from {original['from_name']}, subject {original['subject']}:\n"
                    f"{(original['body_text'] or '')[:2000]}") if original else ""
         return self.llm.chat(
@@ -436,6 +444,8 @@ class MailEngine:
         if re.fullmatch(r"[^@\s]+@[^@\s]+\.\w+", to):
             return to, to, None
         words = " ".join(FILLER_RE.sub(" ", to).split()).lower()
+        if not words:
+            return None, None, "Who should I email? Give a name or an email address."
         with self._conn() as c:
             rows = c.execute("SELECT from_name, from_addr FROM mail_message WHERE lower(from_name) LIKE ? "
                              "OR lower(from_addr) LIKE ? ORDER BY date DESC", (f"%{words}%", f"%{words}%")).fetchall()
@@ -451,6 +461,8 @@ class MailEngine:
 
     def draft_reply(self, which: str, gist: str) -> str:
         """Writes a reply in Lala's voice; nothing is sent until they say yes."""
+        if not (gist or "").strip():
+            return "What should the reply say?"
         rows, question = self._find(which)
         if question:
             return question
@@ -459,6 +471,8 @@ class MailEngine:
         r = rows[0]
         self.current = r["id"]
         body = self._write(r["from_name"], gist, r)
+        if not body or body.startswith("Error:"):
+            return "I couldn't draft that reply right now."
         subject = r["subject"] if re.match(r"\s*re:", r["subject"] or "", re.I) else f"Re: {r['subject']}"
         return self.confirm.request(f"Here's the reply to {r['from_name']}: {body} Send it?",
                                     lambda: self._queue(r.get("reply_to") or r["from_addr"], r["from_name"], subject,
@@ -467,10 +481,14 @@ class MailEngine:
 
     def draft_mail(self, to: str, gist: str, subject: str = "") -> str:
         """A new email to someone who emailed before (or a full address); asks before sending."""
+        if not (gist or "").strip():
+            return "What should the email say?"
         addr, name, question = self._recipient(to)
         if question:
             return question
         body = self._write(name, gist)
+        if not body or body.startswith("Error:"):
+            return "I couldn't draft that email right now."
         subject = subject.strip() or (gist.strip()[:1].upper() + gist.strip()[1:60])
         return self.confirm.request(f"Here's the email to {name}: {body} Send it?",
                                     lambda: self._queue(addr, name, subject, body, None), strict=True)
@@ -585,6 +603,7 @@ class MailEngine:
         return f"Archived the email from {r['from_name']}. It's still in All Mail."
 
     def mark_mail_read(self, which: str = "that", read: bool = True) -> str:
+        read = str(read).lower() not in ("false", "0", "no")
         rows, question = self._find(which)
         if question or not rows:
             return question or "I don't know which email you mean."

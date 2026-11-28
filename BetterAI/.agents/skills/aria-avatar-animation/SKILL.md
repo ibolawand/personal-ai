@@ -54,6 +54,35 @@ top of any pose), hands, eyes, look, face, lift, ik, calm, ownBlinks, alert }`. 
   `perched`, `jumping`, `hide`, `visit`, `carry`, `held`, `atPiano`, `atDesk`).
 - Idle GPU stays low; nothing new renders when nothing moves.
 
+## Hard rules from Lala (2026-11-22; breaking one gets the work thrown away)
+- Never commit; never add, copy into git or modify any `.vrm`/`.vroid` (licence). Model: `ui/avatar/aria_new.vrm`
+  (VRoid VRM 1.0, thick black hoodie, shorts, thigh-highs, boots, long black hair, fox tail).
+- She never kneels. No permanent head-down/looking-at-the-floor pose. No arms-overhead stretches (`stretch` and
+  `sideStretch` have weight 0 on purpose).
+- Floor sit (knees up): arms round her shins, hands clasped in front just below the knees (`rig.kneeHandIK`).
+- Talking gesture: open palm-up hand in front of her belly, elbow near her side (upper-arm twist + forearm palm-up).
+- Companion mode is awake idle, not sleep (`resting()` = only "sleeping").
+- Hands must never go through her body, but NEVER fix that by flinging an arm out: the last-step arm guard
+  (`guardArms` in vrmrig.mjs) only pushes the part more than 2 cm inside; fix bad poses at the pose.
+
+## Traps already hit (don't repeat them)
+- Walking: on her desktop a trip/visit moves the WINDOW, not her root, so her in-page speed is ~0. Anything driven by
+  root velocity (world-planted feet, walkFeetStep) froze her legs and she glided across the screen. Film a real
+  act("trip") in tools/avatar_look.py (its window moves) before calling a walk change done, not only stroll.
+- Measuring pops: compare bone quaternions only after normalizing them. A norm of 0.998 alone reads as a 0.18 rad
+  "jump" with 2*acos(dot); followJoint now returns unit quaternions, but check your own maths.
+- Filming harness: a QWebEngine runJavaScript callback can never come (the page threw): always give the wait a timeout,
+  or the script hangs forever with no output. Run everything in the foreground.
+- Joint smoothing: every joint goes through rig.smoothBones (followJoint, 4.2 rad/s cap) after all IK passes. Don't add
+  bone writes after it (the arm guard in rig.update is the one exception; keep it small).
+- Arm guard: treating a hand as a 3.2 cm ball or measuring legs at their widest made a resting hand count as "inside"
+  her thigh and flung that arm out sideways. Hands are flat (1.6 cm); body capsules use the usual girth.
+- Tail: a collider bar under her bottom (for a window edge) held the tail out flat like a stick: a window on screen is
+  a flat plane behind her, the tail hangs over it like her legs. A fast drop can flip the tail over her hip: settle
+  springs unseen (`rig.reset()`) when she lands on the taskbar edge.
+- Numbers passing ≠ looking right. Every change is judged on screenshots (front AND side, several frames).
+- A forearm bent without an upper-arm twist points straight at the camera (sleeve tunnel / salute).
+
 ## Workflow
 1. Decision + timing in logic.mjs/presence.mjs; tests for order of parts, when it fires and when it must not,
    cancellation, continuity (no per-frame jump above ~0.08 rad at 60 fps).

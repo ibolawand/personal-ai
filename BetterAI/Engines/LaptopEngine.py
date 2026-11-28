@@ -18,6 +18,8 @@ import urllib.parse
 APPS = {
     "vscode":     (["code"], "vscode", ["vs code", "code", "visual studio code", "editor"]),
     "pycharm":    (["pycharm"], "jetbrains-pycharm", ["py charm", "jetbrains"]),
+    "intellij":   (["idea"], "jetbrains-idea", ["intellij idea", "idea"]),
+    "rider":      (["rider"], "jetbrains-rider", ["jetbrains rider"]),
     "chrome":     (["google-chrome"], "google-chrome", ["google chrome", "browser"]),
     "firefox":    (["firefox"], "firefox", []),
     "spotify":    (["spotify"], "spotify", []),
@@ -29,7 +31,7 @@ APPS = {
 
 WEBSITES = {
     "github": "https://github.com", "youtube": "https://youtube.com", "gmail": "https://mail.google.com",
-    "google drive": "https://drive.google.com", "chatgpt": "https://chatgpt.com", "claude": "https://claude.ai",
+    "google drive": "https://drive.google.com", "chatgpt": "https://chatgpt.com",
     "calendar": "https://calendar.google.com", "maps": "https://maps.google.com",
     "stackoverflow": "https://stackoverflow.com", "netflix": "https://netflix.com", "whatsapp": "https://web.whatsapp.com",
 }
@@ -102,12 +104,12 @@ def _read_desktop(path):
 
 
 class MenuApps:
-    """The apps in the Mint menu, re-read at most once a minute (new installs show up)."""
+    """The apps in the Mint menu, re-read at most every 5 minutes (new installs still show up)."""
     def __init__(self):
         self._apps, self._at = [], 0.0
 
     def all(self):
-        if time.time() - self._at > 60:
+        if time.time() - self._at > 300:
             seen, apps = set(), []
             for d in MENU_DIRS:
                 try:
@@ -165,31 +167,42 @@ class LaptopEngine:
                 rows.append((parts[0], parts[2].lower(), parts[4]))
         return rows
 
-    def _app_windows(self, key):
+    def _app_windows(self, key, windows=None):
         frag = APPS[key][1]
-        return [w for w in self._windows() if frag in w[1]]
+        return [w for w in (self._windows() if windows is None else windows) if frag in w[1]]
 
-    def _menu_windows(self, entry):
+    def _menu_windows(self, entry, windows=None):
         frag = entry["wm"]
         title = entry["name"].lower()
-        return [w for w in self._windows() if (frag and frag in w[1]) or title in w[2].lower()]
+        return [w for w in (self._windows() if windows is None else windows) if (frag and frag in w[1]) or title in w[2].lower()]
 
-    def open_app(self, app: str):
+    def _open_one(self, app: str, windows):
         key = _match_app(app)
         if key and shutil.which(APPS[key][0][0]):
-            if self._app_windows(key):
-                return self.switch_to_app(key)
+            wins = self._app_windows(key, windows=windows)
+            if wins:
+                _run(["wmctrl", "-i", "-a", wins[0][0]])
+                return f"Switched to {wins[0][2]}."
             _launch(APPS[key][0])
             return f"Opening {key}."
         entry = self.menu.find(app)
         if not entry:
             return f"I couldn't find an app called '{app}' in your menu."
-        wins = self._menu_windows(entry)
+        wins = self._menu_windows(entry, windows=windows)
         if wins:
             _run(["wmctrl", "-i", "-a", wins[0][0]])
             return f"{entry['name']} is already open — switched to it."
         _launch(["gtk-launch", entry["id"]])
         return f"Opening {entry['name']}."
+
+    def open_app(self, app: str):
+        raw = (app or "").strip()
+        if "," in raw and not _match_app(raw) and not self.menu.find(raw):
+            parts = [p.strip() for p in raw.split(",") if p.strip()]
+            if len(parts) > 1:
+                windows = self._windows()
+                return " ".join(self._open_one(p, windows) for p in parts)
+        return self._open_one(raw, self._windows())
 
     def find_app(self, app: str):
         """'where is packet tracer' / 'do I have discord installed?'"""
@@ -229,7 +242,10 @@ class LaptopEngine:
 
         def do():
             for wid, _, _ in wins:
-                _run(["wmctrl", "-i", "-c", wid])  # polite close — apps can still ask to save
+                try:
+                    _run(["wmctrl", "-i", "-c", wid])  # polite close — apps can still ask to save
+                except Exception:
+                    pass
             return f"Closed {key}."
         n = len(wins)
         return self.confirm.request(f"close {key} ({n} window{'s' if n != 1 else ''})", do)
@@ -248,15 +264,23 @@ class LaptopEngine:
         return (int(vol.group(1)) if vol else None), muted
 
     def set_laptop_volume(self, level):
-        level = max(0, min(100, int(float(level))))
+        try:
+            level = max(0, min(100, int(float(level))))
+        except (TypeError, ValueError):
+            return "Tell me a volume level from 0 to 100."
         _run(["pactl", "set-sink-mute", "@DEFAULT_SINK@", "0"])
         _run(["pactl", "set-sink-volume", "@DEFAULT_SINK@", f"{level}%"])
         return f"Laptop volume set to {level}%."
 
     def change_laptop_volume(self, amount):
-        amount = int(float(amount))
+        try:
+            amount = int(float(amount))
+        except (TypeError, ValueError):
+            return "Tell me how much to change the volume (for example 10 or -10)."
         vol, _ = self._volume()
-        return self.set_laptop_volume((vol or 0) + amount)
+        if vol is None:
+            return "Couldn't read the current volume."
+        return self.set_laptop_volume(vol + amount)
 
     def mute_laptop(self, mute=True):
         on = str(mute).lower() not in ("false", "0", "no")
@@ -291,13 +315,28 @@ class LaptopEngine:
                     "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.ListNames"])
         return re.findall(r"'(org\.mpris\.MediaPlayer2\.[^']+)'", out)
 
-    def media_control(self, action: str):
+    def media_status(self):
+        from Engines.DesktopSensor import read_mpris_media
+        info = read_mpris_media()
+        if not info or (not info.title and info.status != "Playing"):
+            return "Nothing is playing on the laptop right now."
+        by = f" by {info.artist}" if info.artist else ""
+        if info.status == "Playing":
+            return f"Playing '{info.title}'{by} on {info.player}."
+        return f"{info.status}: '{info.title}'{by} on {info.player}."
+
+    def media_control(self, action: str, player: str = ""):
         method = MEDIA_ACTIONS.get((action or "").lower().replace(" ", "_").replace("/", "_"))
         if not method:
             return f"Unknown media action '{action}'. Use one of: {', '.join(MEDIA_ACTIONS)}."
         players = self._players()
         if not players:
             return "No media player is running."
+        if player:
+            want = player.strip().lower()
+            matched = [p for p in players if want in p.lower()]
+            if matched:
+                players = matched
         # prefer one that's currently playing
         target = players[0]
         for p in players:
@@ -363,7 +402,8 @@ class LaptopEngine:
         except Exception:
             pass
         try:
-            mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo") if ":" in l}
+            with open("/proc/meminfo") as f:
+                mem = {l.split(":")[0]: int(l.split()[1]) for l in f if ":" in l}
             used = 1 - mem["MemAvailable"] / mem["MemTotal"]
             parts.append(f"RAM {round(used * 100)}% used")
         except Exception:
@@ -381,9 +421,10 @@ class LaptopEngine:
         parts = []
         try:
             radio = _run(["nmcli", "-t", "-f", "WIFI", "general"]).strip()
-            active = [l.split(":") for l in _run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"]).splitlines()]
-            wifi = [n for n, t in (a[:2] for a in active if len(a) >= 2) if "wireless" in t]
-            wired = [n for n, t in (a[:2] for a in active if len(a) >= 2) if "ethernet" in t]
+            active = [l.rsplit(":", 1) for l in _run(["nmcli", "-t", "-f", "NAME,TYPE", "connection", "show", "--active"]).splitlines()
+                      if ":" in l]
+            wifi = [n.replace(r"\:", ":") for n, t in active if "wireless" in t]
+            wired = [n.replace(r"\:", ":") for n, t in active if "ethernet" in t]
             if radio != "enabled":
                 parts.append("Wi-Fi is off")
             else:
@@ -438,11 +479,15 @@ class LaptopEngine:
 
     def open_website(self, site: str):
         s = (site or "").strip()
+        if not s:
+            return "Which website should I open?"
         key = s.lower()
         if key in WEBSITES:
             url = WEBSITES[key]
-        elif re.match(r"^(https?://)?[\w-]+(\.[\w-]+)+(/\S*)?$", s):
-            url = s if s.startswith("http") else "https://" + s
+        elif re.match(r"^(https?://)?(localhost|127\.0\.0\.1)(:\d+)?(/\S*)?$", s, re.I):
+            url = s if re.match(r"^https?://", s, re.I) else "http://" + s
+        elif re.match(r"^(https?://)?[\w-]+(\.[\w-]+)+(:\d+)?(/\S*)?$", s, re.I):
+            url = s if re.match(r"^https?://", s, re.I) else "https://" + s
         else:
             url = "https://www.google.com/search?q=" + urllib.parse.quote_plus(s)
         _launch(["xdg-open", url])

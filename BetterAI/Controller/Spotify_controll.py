@@ -5,31 +5,57 @@ import shutil
 import subprocess
 import time
 
+import requests
 import spotipy
 from spotipy.oauth2 import SpotifyOAuth
 
 DEVICE_WAIT_S = 15        # after opening the Spotify app, wait this long for it to show up as a device
+RETRY_DELAY_S = 0.2       # brief pause before retrying a dropped Spotify connection once
+TRANSIENT_ERRORS = (
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    ConnectionResetError,
+    BrokenPipeError,
+    TimeoutError,
+)
 
 
 def _words(text):
     return re.sub(r"[^a-z0-9 ]+", " ", (text or "").lower()).split()
 
 
+def _is_transient(exc: Exception) -> bool:
+    if isinstance(exc, TRANSIENT_ERRORS):
+        return True
+    if isinstance(exc, spotipy.SpotifyException) and getattr(exc, "http_status", None) in (500, 502, 503, 504):
+        return True
+    return False
+
+
 def friendly_errors(fn):
-    """Spotify API errors -> a sentence Aria can say, instead of '<tool> failed: http status 403'."""
+    """Spotify API & transient network errors -> retry once on connection resets/timeouts, then a sentence Aria can say."""
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        try:
-            return fn(*args, **kwargs)
-        except spotipy.SpotifyException as e:
-            msg = f"{e.http_status} {getattr(e, 'reason', '')} {e.msg}".lower()
-            if e.http_status == 403 and "premium" in msg:
-                return "Spotify only lets apps control playback with a Premium account."
-            if e.http_status == 404 or "no active device" in msg:
-                return "Spotify isn't running on any device right now. Open Spotify and try again."
-            if e.http_status == 401:
-                return "My Spotify login expired. Restart me and log in to Spotify again."
-            return f"Spotify said no: {e.msg}"
+        for attempt in range(2):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as e:
+                if _is_transient(e) and attempt == 0:
+                    if RETRY_DELAY_S > 0:
+                        time.sleep(RETRY_DELAY_S)
+                    continue
+                if isinstance(e, spotipy.SpotifyException):
+                    msg = f"{e.http_status} {getattr(e, 'reason', '')} {e.msg}".lower()
+                    if e.http_status == 403 and "premium" in msg:
+                        return "Spotify only lets apps control playback with a Premium account."
+                    if e.http_status == 404 or "no active device" in msg:
+                        return "Spotify isn't running on any device right now. Open Spotify and try again."
+                    if e.http_status == 401:
+                        return "My Spotify login expired. Restart me and log in to Spotify again."
+                    return f"Spotify said no: {e.msg}"
+                if _is_transient(e):
+                    return "Spotify dropped the connection — try again in a moment."
+                raise
     return wrapper
 
 
@@ -72,17 +98,21 @@ class SpotifyEngine:
         computer = [d for d in devices if d.get("type") == "Computer"]
         return (computer or devices)[0]["id"]
 
+    @friendly_errors
     def play(self):
         device_id = self._get_device_id()
         if device_id:
             self.sp.start_playback(device_id=device_id)
 
+    @friendly_errors
     def pause(self):
         self.sp.pause_playback()
 
+    @friendly_errors
     def skip(self):
         self.sp.next_track()
 
+    @friendly_errors
     def previous(self):
         self.sp.previous_track()
 
@@ -124,12 +154,15 @@ class SpotifyEngine:
         """Look up the actual artist entity and play their real top tracks,
         instead of fuzzy-matching the artist name against track metadata
         (which can surface covers, remixes, or unrelated tracks)."""
+        artist = (artist or "").strip()
+        if not artist:
+            return "Which artist do you want me to play?"
         device_id = self._get_device_id()
         if not device_id:
             return "No Spotify devices found."
 
         artist_results = self.sp.search(q=artist, limit=5, type="artist", market=self.market)
-        candidates = artist_results["artists"]["items"]
+        candidates = [c for c in (artist_results.get("artists") or {}).get("items") or [] if c]
         if not candidates:
             return f"Couldn't find an artist called '{artist}'"
 
@@ -149,12 +182,15 @@ class SpotifyEngine:
 
     @friendly_errors
     def play_playlist(self, query: str):
+        query = (query or "").strip()
+        if not query:
+            return "Which playlist do you want me to play?"
         device_id = self._get_device_id()
         if not device_id:
             return "No Spotify devices found."
 
-        results = self.sp.search(q=query, limit=1, type="playlist", market=self.market)
-        playlists = results["playlists"]["items"]
+        results = self.sp.search(q=query, limit=5, type="playlist", market=self.market)
+        playlists = [p for p in (results.get("playlists") or {}).get("items") or [] if p]
         if not playlists:
             return f"Couldn't find playlist '{query}'"
 
@@ -168,6 +204,9 @@ class SpotifyEngine:
         permanently gone for apps created after Nov 2024, so this stays
         with search — but scoped to market and biased toward well-known
         tracks in that genre rather than an unfiltered dump."""
+        genre = (genre or "").strip()
+        if not genre:
+            return "What kind of music do you want me to play?"
         device_id = self._get_device_id()
         if not device_id:
             return "No Spotify devices found."
@@ -175,7 +214,7 @@ class SpotifyEngine:
         results = self.sp.search(
             q=f'genre:"{genre.lower()}"', limit=30, type="track", market=self.market
         )
-        tracks = results["tracks"]["items"]
+        tracks = [t for t in (results.get("tracks") or {}).get("items") or [] if t]
 
         if not tracks:
             return self.play_song(genre)
@@ -191,13 +230,18 @@ class SpotifyEngine:
     @friendly_errors
     def now_playing(self):
         current = self.sp.current_playback()
-        if not current or not current["is_playing"]:
+        if not current or not current.get("is_playing"):
             return "Nothing is playing right now."
-        track = current["item"]
-        return f"{track['name']} by {track['artists'][0]['name']}"
+        track = current.get("item")
+        if not track:
+            return "Something is playing, but Spotify didn't give track details."
+        artists = [a["name"] for a in track.get("artists") or [] if a.get("name")]
+        return f"{track['name']} by {', '.join(artists)}" if artists else track["name"]
 
+    @friendly_errors
     def set_volume(self, volume: int):
-        self.sp.volume(max(0, min(100, volume)))
+        volume = max(0, min(100, int(volume)))
+        self.sp.volume(volume)
         return f"Volume set to {volume}%"
 
     # ---------- internals ----------

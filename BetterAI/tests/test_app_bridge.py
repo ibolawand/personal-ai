@@ -33,7 +33,7 @@ def read_events(sock):
             buf += chunk
         line, buf = buf.split(b"\n", 1)
         events.append(json.loads(line.decode()))
-        if events[-1]["type"] in ("done", "status", "error", "tests"):
+        if events[-1]["type"] in ("done", "status", "error", "tests", "scene"):
             return events
 
 
@@ -200,7 +200,7 @@ def test_answer_app_runs_a_turn_without_voice(aria):
     assert (reply, tools, confirm) == ("Sure thing.", ["add_note"], None)
     assert "".join(pieces) == "Sure thing."
     assert spoken == [] and aria.awake is False
-    assert states[0] == "thinking" and states[-1] == "sleeping"
+    assert states[0] == "thinking" and states[-1] == "companion"
 
 
 def test_answer_app_leaves_an_awake_aria_listening(aria):
@@ -510,7 +510,7 @@ def test_edit_app_asks_the_writer_and_is_not_a_conversation(aria):
     assert out == ("<p>Kurz.</p>", "")
     assert aria.writer.calls == [("<p>Lang.</p>", "shorter", "", "Bio", "c", "")]
     assert saved == [] and list(aria._recent) == [] and aria.llm.prompts == []
-    assert states[0] == "thinking" and states[-1] == "sleeping"
+    assert states[0] == "thinking" and states[-1] == "companion"
 
 
 def test_edit_app_waits_for_a_running_turn(aria):
@@ -808,3 +808,318 @@ def test_the_old_study_actions_are_still_called_without_a_test(serve_tests):
     sock = serve_tests(hi_there, study=lambda action, on_text: seen.append(action) or ("ok", [], None))
     ask(sock, {"id": "1", "type": "study", "action": "explain"})
     assert seen == ["explain"]
+
+
+def test_scene_forwards_surfaces_and_props(tmp_path):
+    seen = []
+    sock_path = str(tmp_path / "scene.sock")
+    srv = app_bridge.start(hi_there, path=sock_path, scene=lambda payload: seen.append(payload))
+    try:
+        sock = client(sock_path)
+        events = ask(sock, {
+            "id": "sc1",
+            "type": "scene",
+            "app": "mynotion",
+            "surfaces": [{"id": "table-1", "x": 100, "y": 240, "width": 400, "label": "Schedule table"}],
+            "props": [{"id": "book-1", "kind": "book", "title": "Linear Algebra", "surface": "table-1", "x": 210}],
+        })
+        assert events[-1] == {"id": "sc1", "type": "scene", "ok": True, "events": []}
+        assert seen == [{
+            "app": "mynotion",
+            "window_id": None,
+            "surfaces": [{"id": "table-1", "x": 100, "y": 240, "width": 400, "label": "Schedule table"}],
+            "props": [{"id": "book-1", "kind": "book", "title": "Linear Algebra", "surface": "table-1", "x": 210}],
+        }]
+    finally:
+        srv.close()
+
+
+def test_scene_forwards_room_state_and_events(tmp_path):
+    room = {
+        "weather": "rain",
+        "rain": True,
+        "tests": [{"id": "20261128-BIO-0900", "subject": "Biology", "label": "Biology · Thu", "notebook_id": 4}],
+        "reminders": [{"title": "Lab coat", "when": "15:00"}],
+    }
+    sock_path = str(tmp_path / "scene-room.sock")
+    srv = app_bridge.start(
+        hi_there,
+        path=sock_path,
+        scene=lambda payload: {"events": [{"type": "lamp", "on": True}], "room": room},
+    )
+    try:
+        sock = client(sock_path)
+        events = ask(sock, {"id": "sc2", "type": "scene", "app": "mynotion", "surfaces": [], "props": [],
+                            "state": {"view": "shelf", "lampOn": False}})
+        assert events[-1] == {
+            "id": "sc2",
+            "type": "scene",
+            "ok": True,
+            "events": [{"type": "lamp", "on": True}],
+            "room": room,
+        }
+    finally:
+        srv.close()
+
+
+def test_aria_room_queue_ttl_dedupe_and_snapshot(aria, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(main.time, "monotonic", lambda: clock[0])
+
+    aria.weather = types.SimpleNamespace(rain_soon=lambda: True)
+    aria.test_prep = types.SimpleNamespace(cards=lambda: [
+        {"id": "20261128-BIO-0900", "subject": "Biology", "when": "Thu", "headline": "Biology quiz on Thu",
+         "notebook": {"id": 4, "name": "Biology"}}
+    ])
+    today_str = time.strftime("%Y-%m-%d")
+    aria.reminders = types.SimpleNamespace(pending=lambda kinds=None: [
+        {"text": "Lab coat", "due": time.mktime(time.strptime(f"{today_str} 15:00", "%Y-%m-%d %H:%M"))}
+    ])
+
+    aria._queue_scene_event({"type": "lamp", "on": False})
+    aria._queue_scene_event({"type": "lamp", "on": True})  # dedupes singleton lamp action
+    aria._queue_scene_event({"type": "pet_cat"})
+    clock[0] += 46.0                                        # expires old queue entries (> 45 s)
+    aria._queue_scene_event({"type": "say", "text": "Ready to study?"})
+
+    out = aria._handle_scene_payload({
+        "app": "mynotion",
+        "surfaces": [],
+        "props": [],
+        "state": {"view": "shelf", "lampOn": False, "fanned": False, "radio": False},
+    })
+    assert out["events"] == [{"type": "say", "text": "Ready to study?"}]
+    assert out["room"] == {
+        "weather": "rain",
+        "rain": True,
+        "tests": [{"id": "20261128-BIO-0900", "subject": "Biology", "label": "Biology · Thu", "notebook_id": 4}],
+        "reminders": [{"title": "Lab coat", "when": "15:00"}],
+    }
+    assert aria._mynotion_scene_active() is True
+    assert aria._room_client_state["lampOn"] is False
+    clock[0] += 11.0
+    assert aria._mynotion_scene_active() is False
+
+
+# ── the push subscription: MyNotion's room keeps one connection open and Aria pushes her body's state to it ──
+
+_leftover = {}
+
+
+def _read_line(sock):
+    """One line (what came after it is kept for the next call)."""
+    buf = _leftover.pop(sock, b"")
+    while b"\n" not in buf:
+        chunk = sock.recv(4096)
+        if not chunk:
+            return None
+        buf += chunk
+    line, rest = buf.split(b"\n", 1)
+    if rest:
+        _leftover[sock] = rest
+    return json.loads(line.decode())
+
+
+def _wait(cond, seconds=2.0):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return cond()
+
+
+def test_subscribe_gets_room_and_pushes(tmp_path):
+    path = str(tmp_path / "sub.sock")
+    room = {"weather": "rain", "rain": True, "tests": [], "reminders": []}
+    srv = app_bridge.start(hi_there, path=path, subscribe=lambda: room)
+    try:
+        sock = client(path)
+        sock.sendall(b'{"id":"s1","type":"subscribe"}\n')
+        assert _read_line(sock) == {"id": "s1", "type": "subscribed", "room": room}
+        assert _wait(lambda: srv.subscribers() == 1)
+        assert srv.broadcast({"type": "avatar", "call": "setState", "args": ["thinking"]}) == 1
+        assert _read_line(sock) == {"type": "avatar", "call": "setState", "args": ["thinking"]}
+        sock.close()
+    finally:
+        srv.close()
+
+
+def test_room_messages_reach_callback(tmp_path):
+    path = str(tmp_path / "room.sock")
+    got = []
+    srv = app_bridge.start(hi_there, path=path, subscribe=lambda: {}, room=got.append)
+    try:
+        sock = client(path)
+        sock.sendall(b'{"id":"s1","type":"subscribe"}\n')
+        _read_line(sock)
+        sock.sendall(b'{"type":"room","visible":true,"state":{"view":"shelf","lampOn":true,"junk":5}}\n')
+        assert _wait(lambda: bool(got))
+        assert got[-1] == {"visible": True, "state": {"view": "shelf", "lampOn": True}}
+        sock.close()
+    finally:
+        srv.close()
+
+
+def test_dead_subscriber_is_dropped(tmp_path):
+    path = str(tmp_path / "dead.sock")
+    srv = app_bridge.start(hi_there, path=path, subscribe=lambda: {})
+    try:
+        sock = client(path)
+        sock.sendall(b'{"id":"s1","type":"subscribe"}\n')
+        _read_line(sock)
+        assert _wait(lambda: srv.subscribers() == 1)
+        sock.close()
+        assert _wait(lambda: srv.broadcast({"type": "enter"}) == 0 and srv.subscribers() == 0)
+    finally:
+        srv.close()
+
+
+def test_broadcast_without_subscribers_is_zero(tmp_path):
+    srv = app_bridge.start(hi_there, path=str(tmp_path / "none.sock"))
+    try:
+        assert srv.broadcast({"type": "enter"}) == 0
+        assert srv.subscribers() == 0
+    finally:
+        srv.close()
+
+
+def test_room_report_without_subscribe_is_refused(tmp_path):
+    path = str(tmp_path / "nosub.sock")
+    got = []
+    srv = app_bridge.start(hi_there, path=path, subscribe=lambda: {}, room=got.append)
+    try:
+        sock = client(path)
+        events = ask(sock, {"id": "r1", "type": "room", "visible": True})
+        assert events[-1]["type"] == "error"
+        assert got == []
+    finally:
+        srv.close()
+
+
+class _FakeServer:
+    def __init__(self, takers=1, shown=False):
+        self.takers, self.sent, self.shown = takers, [], shown
+
+    def visible(self):
+        return self.shown
+
+    def broadcast(self, obj):
+        self.sent.append(obj)
+        return self.takers
+
+    def subscribers(self):
+        return self.takers
+
+
+def test_room_action_is_pushed_when_subscribed(aria):
+    aria._app_server = _FakeServer(1, shown=True)
+    launched = []
+    aria.notion = types.SimpleNamespace(launch_mynotion=lambda *a: launched.append(a))
+    aria._do_mynotion_room("lamp_on")
+    assert aria._app_server.sent == [{"type": "room_action", "action": "lamp", "on": True}]
+    assert not getattr(aria, "_pending_scene_events", [])
+    assert launched == []
+
+
+def test_room_action_without_subscriber_is_queued_and_launches(aria):
+    aria._app_server = _FakeServer(0)
+    launched = []
+    aria.notion = types.SimpleNamespace(launch_mynotion=lambda *a: launched.append(a))
+    aria._do_mynotion_room("pet_cat")
+    assert [e["type"] for e in aria._pending_scene_events] == ["pet_cat"]
+    assert launched == [("home",)]
+
+
+def test_room_is_active_while_a_subscriber_shows_it(aria):
+    aria._app_server = _FakeServer(1, shown=False)
+    assert aria._mynotion_scene_active() is False
+    aria._app_server = _FakeServer(1, shown=True)
+    assert aria._mynotion_scene_active() is True
+    aria._on_room_report({"visible": True, "state": {"view": "shelf", "lampOn": True}})
+    assert aria._room_client_state == {"view": "shelf", "lampOn": True}
+    aria._app_server = _FakeServer(0)
+    assert aria._mynotion_scene_active() is False
+
+
+def test_a_new_room_gets_her_body_state(aria):
+    aria.ui = types.SimpleNamespace(avatar_link=types.SimpleNamespace(shared_state=lambda: [("setState", ["idle"])]))
+    assert aria._room_replay() == [{"type": "avatar", "call": "setState", "args": ["idle"]}]
+
+
+def test_prop_click_reply_has_no_type_button(aria):
+    said = []
+    aria.ui = types.SimpleNamespace(message=lambda who, text: said.append(text), set_body_mood=lambda *a: None)
+    aria.notion = None
+    aria._app_server = _FakeServer(0)
+    aria._on_prop_clicked("note-3", "Math")
+    assert said and "'Type'" not in said[0] and "click '" not in said[0]
+
+
+def test_a_subscriber_that_stops_reading_is_closed_so_it_resubscribes(tmp_path):
+    """Dropped for a full buffer: its connection is shut, so MyNotion sees the close and subscribes again."""
+    path = str(tmp_path / "full.sock")
+    srv = app_bridge.start(hi_there, path=path, subscribe=lambda: {})
+    try:
+        sock = client(path)
+        sock.sendall(b'{"id":"s1","type":"subscribe"}\n')
+        _read_line(sock)
+        assert _wait(lambda: srv.subscribers() == 1)
+        big = {"type": "room_info", "room": {"x": "y" * 60000}}
+        for _ in range(200):                                # it doesn't read: its buffer fills up
+            if srv.broadcast(big) == 0:
+                break
+        assert srv.subscribers() == 0
+        sock.settimeout(5)
+        data = b""
+        while True:                                         # what was sent, then the close
+            chunk = sock.recv(1 << 20)
+            if not chunk:
+                break
+            data += chunk
+        whole, _, rest = data.rpartition(b"\n")
+        for line in whole.split(b"\n"):                     # every finished line is whole JSON; at most the very
+            json.loads(line)                                # last is cut short, and only the close follows it
+        assert b"\n" not in rest
+    finally:
+        srv.close()
+
+
+def test_room_visibility_belongs_to_its_connection_and_goes_with_it(tmp_path):
+    path = str(tmp_path / "vis.sock")
+    srv = app_bridge.start(hi_there, path=path, subscribe=lambda: {})
+    try:
+        a, b = client(path), client(path)
+        for sock in (a, b):
+            sock.sendall(b'{"id":"s","type":"subscribe"}\n')
+            _read_line(sock)
+        assert _wait(lambda: srv.subscribers() == 2)
+        a.sendall(b'{"type":"room","visible":true}\n')
+        assert _wait(lambda: srv.visible())
+        b.sendall(b'{"type":"room","visible":false}\n')     # the other window's room isn't up: this one still is
+        time.sleep(0.1)
+        assert srv.visible()
+        a.close()                                           # the window that showed it went away
+        assert _wait(lambda: not srv.visible())
+        b.close()
+    finally:
+        srv.close()
+
+
+def test_replay_goes_only_to_the_new_subscriber_after_its_reply(tmp_path):
+    path = str(tmp_path / "replay.sock")
+    srv = app_bridge.start(hi_there, path=path, subscribe=lambda: {"weather": "clear"},
+                           replay=lambda: [{"type": "avatar", "call": "setState", "args": ["thinking"]}])
+    try:
+        a = client(path)
+        a.sendall(b'{"id":"s","type":"subscribe"}\n')
+        assert _read_line(a)["type"] == "subscribed"
+        assert _read_line(a) == {"type": "avatar", "call": "setState", "args": ["thinking"]}
+        b = client(path)
+        b.sendall(b'{"id":"s","type":"subscribe"}\n')
+        _read_line(b), _read_line(b)
+        a.settimeout(0.3)
+        with pytest.raises(socket.timeout):                 # b's replay didn't go to a
+            a.recv(10)
+    finally:
+        srv.close()

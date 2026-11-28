@@ -9,25 +9,39 @@ from pathlib import Path
 def validate(values):
     if values.get("microphone") not in ("typing", "wake"):
         raise ValueError("Choose typing or wake-word mode.")
-    for key in ("muted", "autonomous_chats", "claude"):
+    for key in ("muted", "camera"):
         if type(values.get(key)) is not bool:
             raise ValueError(f"Invalid setting: {key}")
+    proactive = values.get("proactive", True)
+    if type(proactive) is not bool:
+        raise ValueError("Invalid setting: proactive")
     quiet = values.get("quiet_hours", "")
     if not isinstance(quiet, str) or (quiet and not re.fullmatch(
             r"(?:[01]\d|2[0-3]):[0-5]\d-(?:[01]\d|2[0-3]):[0-5]\d", quiet)):
         raise ValueError("Use HH:MM-HH:MM for quiet hours, or leave them empty.")
     if quiet and quiet[:5] == quiet[6:]:
         raise ValueError("Quiet hours need different start and end times; leave empty to disable.")
-    return {k: values[k] for k in ("microphone", "muted", "autonomous_chats", "claude", "quiet_hours")}
+    size = values.get("avatar_size", 1.0)
+    if isinstance(size, bool):
+        raise ValueError("Avatar size must be a number from 0.8 to 2.5.")
+    try:
+        size = float(size)
+    except (TypeError, ValueError):
+        raise ValueError("Avatar size must be a number from 0.8 to 2.5.") from None
+    if not 0.8 <= size <= 2.5:
+        raise ValueError("Avatar size must be between 0.8 and 2.5.")
+    return {**{k: values[k] for k in ("microphone", "muted", "camera", "quiet_hours")},
+            "proactive": proactive, "avatar_size": round(size, 2)}
 
 
 class Preferences:
     def __init__(self, option=0, path=None):
         self.path = Path(path) if path else Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "aria" / "settings.json"
         self.values = dict(microphone="wake" if option == 2 else "typing", muted=False,
-                           autonomous_chats=os.environ.get("ARIA_AUTONOMOUS_CHATS", "1") != "0",
-                           claude=os.environ.get("ARIA_BIG_MODEL", "1") != "0",
-                           quiet_hours=os.environ.get("ARIA_QUIET", "22:30-08:30"))
+                           camera=os.environ.get("ARIA_CAMERA", "0") == "1",   # after school only (main.py)
+                           proactive=os.environ.get("ARIA_PROACTIVE", "1") != "0",
+                           quiet_hours=os.environ.get("ARIA_QUIET", "22:30-08:30"),
+                           avatar_size=1.0)
         try:
             saved = json.loads(self.path.read_text())
             self.values = validate({**self.values, **saved})
@@ -53,7 +67,9 @@ class Preferences:
     def apply(self, aria):
         from Engines import Desk
         aria.muted = self.values["muted"]
-        aria.autonomous_chats = self.values["autonomous_chats"]
+        aria.camera_wanted = self.values["camera"]
+        aria.proactive_enabled = self.values["proactive"]
         Desk.QUIET = self.values["quiet_hours"]
-        if getattr(aria, "big", None):
-            aria.big.enabled = self.values["claude"]
+        ui = getattr(aria, "ui", None)
+        if ui and hasattr(ui, "set_avatar_size"):
+            ui.set_avatar_size(self.values["avatar_size"])

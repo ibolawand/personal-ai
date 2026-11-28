@@ -30,8 +30,20 @@ def past_day(text: str, today: dt.date = None):
         back = (today.weekday() - WEEKDAYS.index(s.rstrip("s"))) % 7 or 7
         return today - dt.timedelta(days=back)
     d = parse_day(s, today)
-    if d and d > today:                       # "12.11." etc. without a year that landed in the future
-        d = d.replace(year=d.year - 1) if d.replace(year=d.year - 1) <= today else d
+    if d and d > today:                       # "12.11." / "29 feb" without a year that landed in the future
+        if d.month == 2 and d.day == 29:
+            for y in range(today.year, today.year - 9, -1):
+                try:
+                    cand = dt.date(y, 2, 29)
+                except ValueError:
+                    continue
+                if cand <= today:
+                    return cand
+        try:
+            prev = d.replace(year=d.year - 1)
+        except ValueError:
+            prev = dt.date(d.year - 1, d.month, 28)
+        d = prev if prev <= today else d
     return d
 
 

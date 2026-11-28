@@ -37,8 +37,8 @@ def may_self_wake(now: dt.datetime, *, over: bool, idle_s, away_s: float, last_w
 
 
 def should_doze(idle_s, *, over: bool, busy_quiet: bool) -> bool:
-    """Companion goes back to sleep: no input for a while, a lesson (again), quiet hours or the screen locked."""
-    return idle_s is None or idle_s >= DOZE_S or not over or busy_quiet
+    """Sleeping mode is disabled: Companion never dozes back to sleep."""
+    return False
 
 
 # ── what's in front, and how she reacts ──
@@ -48,9 +48,15 @@ import re                                                       # noqa: E402
 
 from Engines.Activity import WATCH_RE                           # noqa: E402
 from Engines.Openers import Openers, free_day, prompt_for, clean_line   # noqa: E402
+from Engines.DesktopSensor import DesktopSensor, read_mpris_media       # noqa: E402
+from Engines.Battery import read_battery                                # noqa: E402
+from Engines.ProactiveEngine import ProactiveGate                       # noqa: E402
 
-SETTLE_S = 60               # just switched app: maybe only passing through
-BODY_EVERY_S = 5 * 60
+SETTLE_S = 20               # just switched app: maybe only passing through
+BODY_EVERY_S = 90           # a gesture about the app in front at most this often (was 5 min: too quiet)
+ROOM_ACT_EVERY_S = 240      # silent gentle interaction inside MyNotion's 3D room at most this often
+VISIT_SETTLE_S = 6          # in a new app this long: she goes over and sits on top of its window
+VISIT_EVERY_S = 45          # and not more often than this (switching back and forth doesn't send her running)
 LINE_EVERY_S = 30 * 60
 
 _BROWSERS = ("firefox", "chrom", "brave", "opera", "vivaldi", "edge")
@@ -86,8 +92,8 @@ def app_kind(wm_class, title: str):
     return "browser" if browser else None
 
 
-BODY = {"code": "think", "video": "curious", "browser": "lookAround", "mynotion": "smile", "terminal": "lean",
-        "music": "rock", "chat": "lean", "docs": "think"}
+BODY = {"code": "think", "video": "curious", "browser": "lookAround", "mynotion": "smile", "terminal": "curious",
+        "music": "daydream", "chat": "cozyClasp", "docs": "think"}
 
 LINES = {
     "code": ["coding again? don't forget to commit 👀", "ooh, what are we building?",
@@ -104,6 +110,31 @@ LINES = {
     "docs": ["reading something smart?", "that looks like homework…", "need help with that?",
              "don't forget to take breaks"],
 }
+
+
+def contextual_line(kind: str, line: str | None, snap=None, ctx=None) -> str | None:
+    """Enrich a picked companion bubble line with live MyNotion note or MPRIS media context when available."""
+    if not line:
+        return line
+    if kind == "mynotion" and isinstance(ctx, dict) and ctx.get("note"):
+        note = ctx["note"]
+        ntitle = getattr(note, "title", "") or (note.get("title", "") if isinstance(note, dict) else "")
+        has_table = getattr(note, "has_table", False) or (note.get("has_table", False) if isinstance(note, dict) else False)
+        unchecked = getattr(note, "unchecked", 0) or (note.get("unchecked", 0) if isinstance(note, dict) else 0)
+        if ntitle and has_table:
+            return f"{ntitle} has a neat table open — mind if I walk across it?"
+        if ntitle and unchecked:
+            return f"Working through {ntitle}? Looks like {unchecked} item{'s' if unchecked != 1 else ''} left."
+        if ntitle:
+            return f"Back in {ntitle} — let me know if you want to quiz or clean it up."
+    if kind == "music" and line == "what are we listening to?" and snap and snap.media:
+        media = snap.media
+        if media.status == "Playing" and media.title:
+            title = media.title[:40]
+            if media.artist and len(title) + len(media.artist) <= 48:
+                return f"Ooh, {title} by {media.artist} — good pick."
+            return f"Ooh, {title} — good pick."
+    return line
 
 
 def next_test(cards, now: dt.datetime, span):
@@ -199,6 +230,12 @@ class Probes:
     tests: Callable                 # -> TestPrep card dicts, nearest first
     rain_soon: Callable             # -> True / False / None
     today_items: Callable = lambda: []  # -> [(text, "HH:MM")]: events and reminders still ahead today
+    active_id: Callable = lambda: None  # -> the X id of the window in front (she goes and sits on it)
+    app_context: Callable = lambda: None  # -> AppContext summary & MyNotion scene props for the active window
+    room_state: Callable = lambda: {}     # -> {"view", "lampOn", "fanned", "radio"} from MyNotion's scene poll
+    on_room: Callable = None              # -> callback(ev: dict) to queue a room action over app_bridge
+    battery: Callable = lambda: None      # -> (pct, status) from /sys/class/power_supply
+    media: Callable = lambda: None        # -> MediaInfo from D-Bus MPRIS
 
     @classmethod
     def real(cls, aria):
@@ -223,6 +260,10 @@ class Probes:
             w = active_window_rect()
             return (w.left, w.top, w.right, w.bottom) if w else None
 
+        def active_id():
+            w = active_window_rect()
+            return w.id if w else None
+
         def today_items():
             rem = getattr(aria, "reminders", None)
             if not rem:
@@ -235,10 +276,21 @@ class Probes:
             return out
 
         weather = getattr(aria, "weather", None)
-        return cls(today_items=_cached(today_items, 60),idle_s=Desk.idle_seconds, active_window=active_window, active_rect=rect,
+        from Engines.AppContext import parse_window_context
+        def app_context():
+            wm, title = active_window() or (None, "")
+            return parse_window_context(wm, title, notion=getattr(aria, "notion", None),
+                                        spotify=getattr(aria, "spotify", None))
+        return cls(today_items=_cached(today_items, 60), active_id=active_id,
+                   app_context=_cached(app_context, 5.0),
+                   idle_s=Desk.idle_seconds, active_window=active_window, active_rect=rect,
                    fullscreen=Desk.fullscreen_app, on_call=Desk.mic_in_use_by_others, locked=Desk.screen_locked,
                    quiet=Desk.in_quiet_hours, school_span=_cached(span, SLOW_S), tests=_cached(tests, SLOW_S),
-                   rain_soon=weather.rain_soon if weather else (lambda: None))
+                   rain_soon=weather.rain_soon if weather else (lambda: None),
+                   room_state=lambda: getattr(aria, "_room_client_state", {}),
+                   on_room=lambda ev: aria._queue_scene_event(ev) if hasattr(aria, "_queue_scene_event") else None,
+                   battery=_cached(read_battery, 15.0),
+                   media=_cached(read_mpris_media, 5.0))
 
 
 def opener_enabled() -> bool:
@@ -246,9 +298,15 @@ def opener_enabled() -> bool:
     return os.environ.get("ARIA_WEEKEND_CHAT", "1") != "0"
 
 
-def free_day_voice() -> bool:
-    """On free days she speaks her lines (ARIA_FREE_DAY_VOICE=0 in Engines/.env keeps them as bubbles only)."""
-    return os.environ.get("ARIA_FREE_DAY_VOICE", "1") != "0"
+def proactive_enabled() -> bool:
+    """Cooldowned proactive desktop nudges on (ARIA_PROACTIVE=0 or Settings turns them off)."""
+    return os.environ.get("ARIA_PROACTIVE", "1") != "0"
+
+
+def companion_voice() -> bool:
+    """She speaks her companion lines out loud, after school and on free days (ARIA_COMPANION_VOICE=0 in Engines/.env,
+    or the older ARIA_FREE_DAY_VOICE=0, keeps them as bubbles only)."""
+    return os.environ.get("ARIA_COMPANION_VOICE", "1") != "0" and os.environ.get("ARIA_FREE_DAY_VOICE", "1") != "0"
 
 
 def _ask(probe, default=None):
@@ -273,13 +331,33 @@ class Companion:
         self._longest_idle = 0.0    # the longest idle seen since the last input
         self.away_s = 0.0           # how long the user was away before the latest input
         self._app, self._app_since = None, 0.0
+        self._books_sent = []
         self._test_sent = False         # the test last sent to her page (False: none sent yet)
         self._rain_sent = None          # whether rain is coming, as last sent (None: not sent yet)
         self._lock = threading.RLock()  # the loop's thread and Aria's (dismissed, after_conversation)
         self.openers = Openers()
+        self.proactive = ProactiveGate()
+        self.proactive.woke(self.clock())
+        self.sensor = DesktopSensor(
+            active_window=lambda: self.probes.active_window(),
+            idle_s=lambda: self.probes.idle_s(),
+            battery=lambda: self.probes.battery(),
+            media=lambda: self.probes.media(),
+            fullscreen=lambda: _ask(self.probes.fullscreen, True),
+            locked=lambda: _ask(self.probes.locked, True),
+            on_call=lambda: _ask(self.probes.on_call, True),
+            quiet=lambda: _ask(self.probes.quiet, True),
+            clock=self.clock,
+        )
         self._opener_busy = False       # an opener is being worded (in its own thread)
         self._answering = False         # Aria woke while an opener was up: talking now answers it
+        self._answering_proactive = False
         self._watch_since = None        # when video in front started (for the break nudge)
+        self._visited = None            # the window she last went over to, and when
+        self._visit_at = None
+        self._last_room_act_at = 0.0
+        self._evening_lamp_day = None
+        self._room_act_turn = 0
         self._run = lambda fn: threading.Thread(target=fn, daemon=True).start()
 
     @staticmethod
@@ -307,32 +385,26 @@ class Companion:
             self.away_s = 0.0
 
     def after_conversation(self, talked: bool = False) -> bool:
-        """Aria is going back to sleep by herself after a conversation (called from her loop, right then): should
-        her avatar stay as the companion? Then Aria shows "companion" instead of "sleeping", with no fade between.
-        A conversation after school, while the user is at the laptop, counts as the day's greeting. `talked`: the user
-        said something in it, so they saw her (reading her reply leaves the mouse still for more than ACTIVE_S)."""
-        p = self.probes
+        """Aria returned to standby after a conversation: keep companion awake on screen (no sleeping mode)."""
         with self._lock:
             was = self.on or self.was_on
             self.on = self.was_on = False
             answering, self._answering = self._answering, False
+            ans_pro, self._answering_proactive = self._answering_proactive, False
             if answering and talked:
                 self.openers.answered()
-            if self.dismissed_day is not None:
+            if ans_pro and talked:
+                self.proactive.answered()
+            if not self.enabled():
                 return False
             now = self.now()
-            idle = _ask(p.idle_s)
-            if not school_over(now, _ask(p.school_span, UNKNOWN)) or idle is None \
-                    or should_doze(idle, over=True, busy_quiet=False) \
-                    or any(_ask(probe, True) for probe in (p.quiet, p.locked, p.fullscreen, p.on_call)):
-                return False
-            if not was:
-                if idle > ACTIVE_S and not talked:
-                    return False                    # nobody saw that wake (a reminder while away): greet later
-                self.last_wake = now                # talking after school counts as the greeting
+            idle = _ask(self.probes.idle_s)
+            if not was and (idle is None or idle <= ACTIVE_S or talked):
+                self.last_wake = self.last_wake or now
             self.on = True
             self._app, self._app_since = None, self.clock()
             self.openers.woke(self.clock())         # no opener right on top of the conversation
+            self.proactive.woke(self.clock())
             return True
 
     def _track_idle(self, idle):
@@ -360,56 +432,47 @@ class Companion:
             if self.on:
                 self.on, self.was_on = False, True      # her conversation owns the screen now
                 self._answering = self.openers.open_since(self.clock())
+                self._answering_proactive = self.proactive.open_since(self.clock())
             return
         now = self.now()
         idle = _ask(p.idle_s)
         self._track_idle(idle)
         if self.on:
-            if self.aria._sleep_request.is_set():          # the menu's "go to sleep" while only the companion is up
+            if getattr(self.aria, "_sleep_request", None) and self.aria._sleep_request.is_set():
                 self.aria._sleep_request.clear()
-                self.on, self.was_on = False, False
-                self.dismissed_day, self.away_s = now.date(), 0.0
-                self.ui.set_state("sleeping")
-                return
-            over = school_over(now, _ask(p.school_span, UNKNOWN))
-            if should_doze(idle, over=over, busy_quiet=bool(_ask(p.quiet, True) or _ask(p.locked, True))):
-                self.on = False
-                self.ui.set_state("sleeping")
-                print("[Companion] dozed off")
+            if any(_ask(probe, False) for probe in (p.quiet, p.locked)):
                 return
             self._react()
             return
 
         self.was_on = False
-        if self.dismissed_day is not None:
-            if self.dismissed_day == now.date() and self.away_s < AWAY_S:
-                return
-            self.dismissed_day = None
-        if idle is None:
-            return
+        self._show()
         over = school_over(now, _ask(p.school_span, UNKNOWN))
-        if not over:
-            return
         busy = any(_ask(probe, True) for probe in (p.quiet, p.locked, p.fullscreen, p.on_call))
-        if may_self_wake(now, over=over, idle_s=idle, away_s=self.away_s, last_wake=self.last_wake, busy=busy):
+        if idle is not None and may_self_wake(now, over=over, idle_s=idle, away_s=self.away_s,
+                                              last_wake=self.last_wake, busy=busy):
             self.last_wake, self.away_s = now, 0.0
-            self._show()
+            if hasattr(self.ui, "set_body_mood"):
+                self.ui.set_body_mood("happy", 0.50, 4.0, False)
             self.openers.woke(self.clock())
+            self.proactive.woke(self.clock())
             self._say(wake_line(now, self._next_test(now), _ask(p.rain_soon)), now)
             print("[Companion] woke")
 
     def _say(self, line, now):
-        """One line of hers: a bubble after school; on a free day she says it out loud as well (Aria.speak: the
-        bubble and her voice, or only the bubble when the voice is muted or missing). Speaking takes a while, so it
-        runs off the loop; afterwards her avatar goes back to keeping you company."""
+        """One line of hers, said out loud (Aria.speak: the bubble and her voice, or only the bubble when the voice is
+        muted or missing), after school and on free days alike. Speaking takes a while, so it runs off the loop;
+        afterwards her avatar goes back to keeping you company."""
         speak = getattr(self.aria, "speak", None)
-        if not (speak and free_day_voice() and free_day(now, _ask(self.probes.school_span, UNKNOWN))):
+        if not (speak and companion_voice()):
             self.ui.message("aria", line)
             return
 
         def work():
             try:
+                started = time.monotonic()
                 speak(line)
+                print(f"[Companion] said ({time.monotonic() - started:.1f} s): {line}")
             except Exception as e:
                 print(f"[Companion] couldn't say it: {type(e).__name__}: {e}")
                 self.ui.message("aria", line)
@@ -442,20 +505,42 @@ class Companion:
         self._app, self._app_since = None, self.clock()
         self.ui.set_state("companion")
 
+    def _snapshot(self, p: Probes, now: dt.datetime):
+        over = school_over(now, _ask(p.school_span, UNKNOWN))
+        focus = getattr(self.aria, "focus", None)
+        in_focus = bool(focus and getattr(focus, "in_session", False) and not getattr(focus, "on_break", False))
+        return self.sensor.snapshot(hour=now.hour, school_over=over, in_focus_work=in_focus)
+
+    def _glance_active(self, p: Probes):
+        rect = _ask(p.active_rect)
+        if rect:
+            self.ui.glance((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2, GLANCE_S)
+
     def _react(self):
         p = self.probes
-        wm, title = _ask(p.active_window, (None, "")) or (None, "")
-        kind = app_kind(wm, title)
         t = self.clock()
+        now = self.now()
+        snap = self._snapshot(p, now)
+        kind = app_kind(snap.wm_class, snap.title)
         if kind != self._app:
             self._app, self._app_since = kind, t
         if kind == "video":
             self._watch_since = self._watch_since or t
         elif kind is not None:
             self._watch_since = None                # (a moment on Aria herself doesn't end a video stretch)
-        if kind in ("call", "game") or _ask(p.fullscreen, True) or _ask(p.on_call, True):
+        if kind in ("call", "game") or snap.fullscreen or snap.on_call:
             return
-        now = self.now()
+        self._visit(kind, t)
+        ctx = _ask(p.app_context) if kind == "mynotion" else None
+        books = list(ctx.get("books") or []) if isinstance(ctx, dict) else []
+        if books != self._books_sent:
+            self._books_sent = books
+            if hasattr(self.ui, "set_scene_props"):
+                self.ui.set_scene_props(books)
+        if self._maybe_proactive(p, t, now, snap=snap):
+            return
+        if kind == "mynotion":
+            self._maybe_room_action(p, t, now)
         free = free_day(now, _ask(p.school_span, UNKNOWN)) and opener_enabled()
         if free and kind is not None and t - self._app_since >= SETTLE_S and self._opener(kind, t, now):
             return
@@ -465,12 +550,97 @@ class Companion:
                                             body_every=BODY_EVERY_S / 2 if free else BODY_EVERY_S, lines=not free)
         if not gesture:
             return
+        line = contextual_line(kind, line, snap=snap, ctx=ctx)
         self.ui.avatar_act(gesture)
-        rect = _ask(p.active_rect)
-        if rect:
-            self.ui.glance((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2, GLANCE_S)
+        if hasattr(self.ui, "set_body_mood"):
+            mood_map = {"video": "curious", "music": "happy", "mynotion": "happy"}
+            mood = "sleepy" if (kind in ("code", "docs") and now.hour >= 22) else mood_map.get(kind)
+            if mood:
+                self.ui.set_body_mood(mood, 0.42, 4.5, False)
+        self._glance_active(p)
         if line:
-            self.ui.message("aria", line)
+            self._say(line, now)
+
+    def _visit(self, kind, t):
+        """You switched to an app and stayed a few seconds: she goes over and sits on top of its window (the page
+        does it only if that window has an edge she can sit on). Once per window you switch to, at most every
+        VISIT_EVERY_S."""
+        if kind is None or t - self._app_since < VISIT_SETTLE_S:
+            return
+        if self._visit_at is not None and t - self._visit_at < VISIT_EVERY_S:
+            return
+        wid = _ask(self.probes.active_id)
+        if not wid or wid == self._visited:
+            return
+        self._visited, self._visit_at = wid, t
+        self.ui.avatar_visit(wid)
+
+    def _maybe_proactive(self, p: Probes, t: float, now: dt.datetime, snap=None) -> bool:
+        """Evaluate cooldowned desktop suggestions; surfaces as a quiet bubble + gesture without opening the mic."""
+        if not getattr(self.aria, "proactive_enabled", proactive_enabled()):
+            return False
+        if snap is None:
+            snap = self._snapshot(p, now)
+        due_soon = None
+        today = _ask(p.today_items, []) or []
+        if today:
+            due_soon = today[0][0]
+        else:
+            card = self._next_test(now)
+            if card and card.get("days") is not None and card["days"] <= 1:
+                due_soon = f"your {card['subject']} test"
+        dictating = bool(getattr(getattr(self.aria, "dictation", None), "active", False))
+        sug = self.proactive.evaluate(
+            snap,
+            awake=bool(getattr(self.aria, "awake", False)),
+            muted=bool(getattr(self.aria, "muted", False)),
+            dictating=dictating,
+            due_soon=due_soon,
+            t=t,
+            day=now.date(),
+        )
+        if sug is None:
+            return False
+        self.proactive.record_shown(sug, t, now.date())
+        self.reactions.body_at = t
+        self.reactions.line_at = t
+        self.ui.avatar_act(sug.gesture)
+        if sug.mood and hasattr(self.ui, "set_body_mood"):
+            self.ui.set_body_mood(sug.mood, 0.50, 5.0, False)
+        self._glance_active(p)
+        self.ui.message("aria", sug.text)
+        remember = getattr(self.aria, "remember_said", None)
+        if remember:
+            _ask(lambda: remember(sug.text))
+        print(f"[Proactive] ({sug.rule}): {sug.text}")
+        return True
+
+    def _maybe_room_action(self, p: Probes, t: float, now: dt.datetime):
+        """Occasional gentle silent interaction inside MyNotion's 3D room (never triggers unprompted sound)."""
+        if not callable(p.on_room) or (t - self._app_since) < SETTLE_S:
+            return
+        last_act = getattr(self, "_last_room_act_at", 0.0)
+        if last_act and (t - last_act) < ROOM_ACT_EVERY_S:
+            return
+        state = _ask(p.room_state, {}) or {}
+        if isinstance(state, dict) and state.get("view") == "other":
+            return
+        self._last_room_act_at = t
+        if now.hour >= 17 and isinstance(state, dict) and state.get("lampOn") is False \
+                and getattr(self, "_evening_lamp_day", None) != now.date():
+            self._evening_lamp_day = now.date()
+            p.on_room({"type": "lamp", "on": True})
+            p.on_room({"type": "say", "text": "Getting cozy in here — turned on the lamp."})
+            return
+        turn = getattr(self, "_room_act_turn", 0)
+        self._room_act_turn = turn + 1
+        if turn % 2 == 0:
+            p.on_room({"type": "pet_cat"})
+            p.on_room({"type": "say", "text": "Psst, sleepy kitty."})
+        else:
+            fanned = bool(state.get("fanned")) if isinstance(state, dict) else False
+            p.on_room({"type": "fan_aria", "open": not fanned})
+            p.on_room({"type": "say", "text": "Fanned out our notes." if not fanned else "Tidied up our notes."})
 
     def _opener_facts(self, kind, t, now):
         """What an opener may be about, right now (Engines/Openers.py pick)."""

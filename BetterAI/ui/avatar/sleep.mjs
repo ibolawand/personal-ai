@@ -1,12 +1,9 @@
-// Sleep only arranges her body. It never changes Aria's microphone or conversation state.
-export function resting(state, focus = 'off') {
-  return (state === 'sleeping' || state === 'companion') && focus === 'off';
+// Aria stays awake all day (no sleeping / zZz mode). In standby companion mode she keeps her eyes open and stays active.
+export function resting() {
+  return false;
 }
 
-export function sleepAction({ asleep, busy, seated, perched, canPerch, sinceRest, sinceDoze }) {
-  if (!asleep || busy) return null;
-  if (!seated && !perched) return canPerch ? { perch: true } : { sit: true };
-  if (sinceRest > 12 && sinceDoze > 45) return { gesture: 'doze' };
+export function sleepAction() {
   return null;
 }
 
@@ -18,7 +15,7 @@ export function wakeAction({ waking, seated, perched, jumping }) {
   return null;
 }
 
-// Music and newly raised windows may catch her attention after school, never during quiet sleep.
-export function sleepAllowsActivity(state) {
-  return state !== 'sleeping';
+// Companion and standby stay open to activity (no quiet sleep mode).
+export function sleepAllowsActivity() {
+  return true;
 }

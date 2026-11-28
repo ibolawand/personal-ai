@@ -46,8 +46,9 @@ else:
 
 
 def _candidate_indexes():
-    if CAMERA_INDEX not in (None, ""):
-        return [int(CAMERA_INDEX)]
+    idx = CAMERA_INDEX if CAMERA_INDEX not in (None, "") else os.environ.get("CAMERA_INDEX")
+    if idx not in (None, ""):
+        return [int(idx)]
     sysfs = "/sys/class/video4linux"
     if os.path.isdir(sysfs):
         found = sorted(int(d[5:]) for d in os.listdir(sysfs) if d.startswith("video") and d[5:].isdigit())
@@ -74,6 +75,9 @@ RECOGNITION_CONFIRM_FRAMES = 8
 # Seconds without any face before we decide the person left. The face detector loses
 # you whenever you look down at the keyboard, so this must be generous.
 GONE_AFTER_SECONDS = 20
+DETECT_WIDTH = 320          # faces are looked for in a picture this wide: a face at the desk is big, and the full
+                            # picture at 94 sizes took 81 ms on up to 16 threads, 5x a second, slowing her replies
+cv2.setNumThreads(2)        # OpenCV's pool otherwise takes every core the language model needs
 
 
 class AriaVision:
@@ -89,9 +93,14 @@ class AriaVision:
         self._frame          = None          # latest frame from the loop, shared with snapshot()
         self._frame_lock     = threading.Lock()
         self._camera_index   = None
+        self._camera_missing = False         # opening it was tried and found nothing (Health tells this apart)
         self._last_face_at   = 0.0
         self._unknown_fired  = False
         self.on_face_sample  = None          # fn(width_share, centre_y_share) per frame with a face (posture)
+        self.on_face_at      = None          # fn(centre_x_share, centre_y_share, width_share): where the face is
+        # Whether the camera may be on right now (main.py: the Camera setting, and only after school). While it
+        # returns False the camera is released (its light goes off) and nothing is looked at.
+        self.allowed         = camera_on
 
         os.makedirs(FACES_DIR, exist_ok=True)
 
@@ -244,7 +253,7 @@ class AriaVision:
     # ── Detection Loop ────────────────────────────────────────────────────────
 
     def start(self):
-        if self._running or not camera_on():
+        if self._running:
             return
         # Let a previous loop finish releasing the camera before reopening it
         if self._thread and self._thread.is_alive():
@@ -257,24 +266,55 @@ class AriaVision:
     def stop(self):
         self._running = False
 
-    def _loop(self):
-        cap, idx = open_camera()
-        if cap is None:
-            print("⚠  No working camera found — vision disabled "
-                  "(set CAMERA_INDEX in Engines/.env if you have one)")
-            self._running = False
-            return
-        self._camera_index = idx
-        print(f"👁  Using camera {idx}")
-        failed_reads = 0
+    def _may_look(self) -> bool:
+        try:
+            return bool(self.allowed())
+        except Exception as e:
+            print(f"[Vision] allowed check failed: {e}")
+            return False
 
+    def _pause(self, cap):
+        """Not allowed now (setting off, or school): let go of the camera and forget who is here, quietly."""
+        if cap is not None:
+            cap.release()
+            print("[Vision] Camera off (not allowed right now)")
+        self._camera_index = None
+        self._present = False
+        self._current_user = None
+        with self._frame_lock:
+            self._frame = None
+
+    def _loop(self):
+        cap = None
+        failed_reads = 0
         consecutive_full    = 0
         CONFIRM_PRESENT     = 4
-
-        # Rolling buffer of recent recognition results for stability
-        recent_results = []
+        recent_results = []         # rolling buffer of recent recognition results for stability
+        missing_logged = False
 
         while self._running:
+            if not self._may_look():
+                if cap is not None or self._camera_index is not None:
+                    self._pause(cap)
+                    cap = None
+                    consecutive_full = 0
+                    recent_results.clear()
+                time.sleep(15)
+                continue
+            if cap is None:
+                cap, idx = open_camera()
+                if cap is None:
+                    self._camera_missing = True
+                    if not missing_logged:
+                        print("⚠  No working camera found — trying again in a minute "
+                              "(set CAMERA_INDEX in Engines/.env if you have one)")
+                        missing_logged = True
+                    time.sleep(60)
+                    continue
+                missing_logged = False
+                self._camera_missing = False
+                self._camera_index = idx
+                print(f"👁  Using camera {idx}")
             ret, frame = cap.read()
             if not ret:
                 failed_reads += 1
@@ -282,11 +322,8 @@ class AriaVision:
                     print("[Vision] ⚠  Camera stopped giving frames — reconnecting")
                     cap.release()
                     time.sleep(2)
-                    cap, idx = open_camera()
-                    if cap is None:
-                        print("⚠  Camera lost — vision disabled")
-                        self._running = False
-                        return
+                    cap = None
+                    self._camera_index = None
                     failed_reads = 0
                 time.sleep(0.5)
                 continue
@@ -295,9 +332,7 @@ class AriaVision:
                 self._frame = frame
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            dets = self._detector.detectMultiScale(
-                gray, scaleFactor=1.03, minNeighbors=2, minSize=(30, 30)
-            )
+            dets = self._faces(gray)
 
             if len(dets) > 0:
                 self._last_face_at = time.time()   # any face counts as still here (looking down loses it)
@@ -307,11 +342,18 @@ class AriaVision:
                         self.on_face_sample(fw / frame.shape[1], (fy + fh / 2) / frame.shape[0])
                     except Exception as e:
                         print(f"[Vision] face sample: {e}")
+                if self.on_face_at:
+                    fx, fy, fw, fh = max(dets, key=lambda d: d[2])
+                    try:
+                        self.on_face_at((fx + fw / 2) / frame.shape[1], (fy + fh / 2) / frame.shape[0],
+                                        fw / frame.shape[1])
+                    except Exception as e:
+                        print(f"[Vision] face position: {e}")
                 consecutive_full  += 1
 
                 if consecutive_full >= CONFIRM_PRESENT:
                     self._face_seen(time.time())
-                    x, y, w, h = dets[0]
+                    x, y, w, h = max(dets, key=lambda d: d[2])
                     face = cv2.resize(gray[y:y + h, x:x + w], (200, 200))
                     name = self._recognise(face)
 
@@ -336,7 +378,8 @@ class AriaVision:
 
             time.sleep(0.2)
 
-        cap.release()
+        if cap is not None:
+            cap.release()
         with self._frame_lock:
             self._frame = None
 
@@ -351,10 +394,20 @@ class AriaVision:
             self._present = True
             self._unknown_fired = False
 
+    def _faces(self, gray):
+        """Faces in a grey frame, as (x, y, w, h) in its own pixels, found on a small copy (2 ms instead of 81)."""
+        h, w = gray.shape[:2]
+        k = DETECT_WIDTH / w if w > DETECT_WIDTH else 1.0
+        small = cv2.resize(gray, (round(w * k), round(h * k)), interpolation=cv2.INTER_AREA) if k < 1 else gray
+        found = self._detector.detectMultiScale(small, scaleFactor=1.1, minNeighbors=4, minSize=(24, 24))
+        return [tuple(int(round(v / k)) for v in d) for d in found]
+
     def _recognised(self, top_name):
         """The last frames agree on who it is (a name) or that it's nobody known (None)."""
         if top_name:
-            if top_name != self._current_user:
+            # A name sticks for the visit: with two learnt profiles of one person it flipped Lala/lawand every few
+            # seconds, and each flip re-saved the name and counted as someone arriving.
+            if self._current_user is None:
                 self._current_user = top_name
                 label_id = self._get_label_id(top_name)
                 if label_id:
@@ -380,7 +433,7 @@ class AriaVision:
     def snapshot(self):
         """Latest camera frame (BGR) or None. Reuses the running loop's camera instead of
         opening it a second time — Linux webcams can't be opened twice."""
-        if not camera_on():
+        if not self._may_look():
             return None
         if self._running:
             for _ in range(10):
@@ -406,7 +459,7 @@ class AriaVision:
 
         recognized_name = None
         if len(dets) > 0 and self._trained:
-            x, y, w, h  = dets[0]
+            x, y, w, h  = max(dets, key=lambda d: d[2])
             face         = cv2.resize(gray[y:y + h, x:x + w], (200, 200))
             recognized_name = self._recognise(face)
 

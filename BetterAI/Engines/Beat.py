@@ -199,5 +199,13 @@ class BeatReader:
         p, self._proc = self._proc, None
         if p and p.poll() is None:
             p.terminate()
+            try:
+                p.wait(timeout=2)
+            except Exception:
+                try:
+                    p.kill()
+                    p.wait(timeout=1)
+                except Exception:
+                    pass
         with self._lock:
             self._buf = np.zeros(0, np.int16)

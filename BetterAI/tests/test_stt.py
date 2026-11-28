@@ -100,6 +100,16 @@ def test_a_long_first_sentence_starts_at_its_first_clause():
     assert first_chunks("Done, milk's on the list.") == ["Done, milk's on the list."]           # short: as is
     assert first_chunks("A sentence without any comma that is long enough to matter here for sure.") == [
         "A sentence without any comma that is long enough to matter here for sure."]
+    # Long comma-less sentence with a real clause conjunction splits cleanly for faster first-audio latency
+    assert first_chunks("I can organize your biology notes right now and then quiz you on the key chapters.") == [
+        "I can organize your biology notes right now", "and then quiz you on the key chapters."]
+
+
+def test_natural_barge_in_hooks_are_accepted():
+    from Engines.voice_engine import VoiceEngine
+    v = VoiceEngine.__new__(VoiceEngine)
+    for phrase in ("hey aria", "okay stop", "never mind", "cancel that"):
+        assert v._is_real_interrupt(phrase, level=1000), phrase
 
 
 def test_a_clip_without_a_voice_is_noticed():

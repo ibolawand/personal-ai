@@ -166,6 +166,7 @@ export function buildFigure(THREE) {
   face();
 
   const sum = axis => ['hips', 'spine', 'chest', 'neck', 'head'].reduce((total, name) => total + bones[name].rotation[axis], 0);
+  const hipsRest = bones.hips.position.clone(), hipsOffset = new THREE.Vector3();
 
   return {
     root, bones,
@@ -179,11 +180,24 @@ export function buildFigure(THREE) {
         return q;
       };
       set(bone.quaternion, angles);
+      if (name === 'hips') bone.position.copy(hipsRest).add(hipsOffset);   // the weight shift over her planted feet
       if (toward && weight) bone.quaternion.slerp(set(aim, toward), weight);
-      // and it gets there from where it was (logic.mjs followJoint): a short filter on every joint, so a new action
-      // starting or one being cut short never makes a joint pop, and a spring on her arms (they lag and settle)
-      bone.quaternion.fromArray(followJoint(last, name, bone.quaternion.toArray(), dt, follow));
+      if (follow >= 0) bone.quaternion.fromArray(followJoint(last, name, bone.quaternion.toArray(), dt, follow));
     },
+    smoothBones(names, dt, follow, maxSpeed = Infinity, exact = null, pinned = null) {
+      const exactFollow = dt > 0 ? 1 - Math.exp(-dt / 0.02) : 1;
+      for (const name of names) {
+        const b = bones[name];
+        if (!b) continue;
+        if (pinned?.[name]) {
+          last.set(name, { q: b.quaternion.toArray(), v: [0, 0, 0] });
+          continue;
+        }
+        const f = exact?.has(name) ? exactFollow : follow;
+        b.quaternion.fromArray(followJoint(last, name, b.quaternion.toArray(), dt, f, maxSpeed));
+      }
+    },
+    setHipsOffset(x, y, z) { hipsOffset.set(x || 0, y || 0, z || 0); },
     setBlink(w) { state.blink = w; },
     setMouth(w) { state.mouth = w; state.round = 0; },
     /** The vowel shapes: she has one mouth, so they open it, and "ou" / "oh" make it round. */
@@ -197,7 +211,18 @@ export function buildFigure(THREE) {
     wrist(side, out = new THREE.Vector3()) { return bones[`${side}LowerArm`].localToWorld(out.set(side === 'left' ? 0.125 : -0.125, 0, 0)); },
     fingerTip: null,
     where(name) { return bones[name] ? bones[name].getWorldPosition(new THREE.Vector3()).toArray().map(n => +n.toFixed(3)) : null; },
-    setExpression(name, w) { if (name in state) state[name] = w; },
+    boneQuats(names) {
+      const out = {};
+      for (const n of names) if (bones[n]) out[n] = bones[n].quaternion.toArray();
+      return out;
+    },
+    setExpression(name, w) {
+      // the coded face parts map onto her simple face; the last of two parts sharing a key is the stronger one
+      const key = { smile: 'happy', relaxed: 'relaxed', browUp: 'surprised', browDown: 'focused',
+                    eyeWide: 'surprised', eyeSquint: 'amused', cheek: 'amused', mouthPress: 'uncertain',
+                    jaw: 'surprised' }[name] || name;
+      if (key in state) state[key] = w;
+    },
     /** Where her eyes look: x and y from -1 to 1. */
     look(x, y) {
       for (const eye of eyes) eye.iris.position.set(0.013 * x, -0.004 + 0.011 * y, 0.012);

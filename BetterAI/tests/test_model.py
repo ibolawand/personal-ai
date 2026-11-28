@@ -82,7 +82,7 @@ def real_aria(aria, memory, tmp_path, monkeypatch):
     aria.tools = ToolEngine(spotify=s, vision=s, reminders=aria.reminders, focus=s, screen=s, laptop=s,
                             files=FilesEngine(aria.confirm, roots=[str(tmp_path)]), notion=aria.notion,
                             memory_note=s, activity=s, weather=s, recall=s, health=s, posture=s, quiz=s, face_learner=lambda name='': 'Okay, look at the camera.', mail=s,
-                            writer=WriterStub())
+                            writer=WriterStub(), dev=s)
     return aria
 
 
@@ -113,6 +113,10 @@ COMMANDS = [
     ("add a section about mitosis to my biology note", "edit_note"),
     ("put a short summary at the top of this note", "edit_note"),
     ("fix the spelling in my biology note", "edit_note"), ("translate this note into English", "edit_note"),
+    ("500 grams to pounds", "convert_units"), ("put on some jazz", "play_genre"),
+    ("bring up discord", "open_app"),
+    ("what's the git status of this repo?", "git_status"),
+    ("is anything running on port 5173?", "dev_status"),
 ]
 
 
@@ -165,6 +169,7 @@ def test_from_the_phone_she_cannot_touch_the_laptop(real_aria):
 
 
 CHAT = ["hello", "wow you missed me?", "i see oki :(", "nothing i am bored", "are you annoyed", "you",
+        "how can I make you hate me",
         "i want to have the freedom of choice", "why acting like this", "don't wait", "yes sit and watch",
         "i am tired of school", "so what is your desire", "it is 4pm here", "never thouhg an ai can be annoying",
         "what should i eat tonight", "lol"]

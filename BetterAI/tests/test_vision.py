@@ -1,3 +1,4 @@
+import time
 """Presence and recognition from the camera loop, without a camera (the decisions only)."""
 import types
 
@@ -97,11 +98,57 @@ def whole_cam(monkeypatch):
     return v
 
 
-def test_the_camera_stays_off_by_default(whole_cam, monkeypatch):
+class _FakeCap:
+    def __init__(self, log):
+        self.log = log
+    def read(self):
+        import numpy as np
+        return True, np.zeros((120, 160, 3), dtype=np.uint8)      # an empty picture: no face
+    def release(self):
+        self.log.append("released")
+
+
+@pytest.fixture
+def real_cam(monkeypatch):
+    """A complete AriaVision running its real loop on a fake camera (opening and releasing are recorded)."""
+    v = V.AriaVision(lambda n: None, lambda: None, lambda: None, memory=types.SimpleNamespace(get_face_profiles=lambda: []))
+    v.opened = []
+    monkeypatch.setattr(V, "open_camera", lambda: (v.opened.append("camera"), (_FakeCap(v.opened), 0))[1])
+    real_sleep = time.sleep
+    monkeypatch.setattr(V.time, "sleep", lambda s: real_sleep(min(s, 0.02)))     # its waits, shortened
+    yield v
+    v.stop()
+
+
+_real_sleep = time.sleep
+
+
+def _until(cond, tries=100):
+    for _ in range(tries):
+        if cond():
+            return True
+        _real_sleep(0.02)
+    return False
+
+
+def test_the_camera_stays_off_by_default(real_cam, monkeypatch):
     monkeypatch.delenv("ARIA_CAMERA", raising=False)
-    whole_cam.start()
-    assert whole_cam._running is False and whole_cam._thread is None
-    assert whole_cam.snapshot() is None and whole_cam.opened == []      # nothing ever opens it, not even a snapshot
+    real_cam.start()                    # the loop waits for allowed() (main.py: the setting, after school)
+    _real_sleep(0.2)
+    assert real_cam.snapshot() is None and real_cam.opened == []      # nothing ever opens it, not even a snapshot
+    assert real_cam._camera_index is None
+
+
+def test_the_camera_is_let_go_when_no_longer_allowed(real_cam):
+    allowed = [True]
+    real_cam.allowed = lambda: allowed[0]
+    real_cam.start()
+    assert _until(lambda: real_cam._camera_index == 0) and real_cam.opened == ["camera"]
+    allowed[0] = False                  # a lesson starts: the camera is released, its light goes off
+    assert _until(lambda: real_cam._camera_index is None)
+    assert "released" in real_cam.opened and real_cam.snapshot() is None
+    allowed[0] = True                   # school is over again: it opens once more
+    assert _until(lambda: real_cam.opened.count("camera") == 2)
 
 
 def test_aria_camera_1_turns_it_on(whole_cam, monkeypatch):
@@ -110,3 +157,31 @@ def test_aria_camera_1_turns_it_on(whole_cam, monkeypatch):
     whole_cam._thread.join(2)
     assert whole_cam.opened == ["loop"]
 
+
+
+def test_a_name_sticks_for_the_visit():
+    """Two learnt profiles of one person flipped Lala/lawand every few seconds: each flip was an 'arrival'."""
+    seen, saved = [], []
+    v = V.AriaVision(seen.append, lambda: None, lambda: None,
+                     memory=types.SimpleNamespace(get_face_profiles=lambda: [], record_face_seen=lambda i: None,
+                                                  forget_like=lambda p: None, save_memory=saved.append))
+    v._get_label_id = lambda name: 1
+    for name in ["Lala", "lawand", "Lala", "lawand"]:
+        v._recognised(name)
+    assert seen == ["Lala"] and len(saved) == 1
+    v._current_user = None                    # gone, then back: a new visit
+    v._recognised("lawand")
+    assert seen == ["Lala", "lawand"]
+
+
+def test_faces_are_found_on_a_small_copy_and_scaled_back(monkeypatch):
+    import numpy as np
+    v = V.AriaVision(lambda n: None, lambda: None, lambda: None, memory=types.SimpleNamespace(get_face_profiles=lambda: []))
+    sizes = []
+    class Det:
+        def detectMultiScale(self, img, **kw):
+            sizes.append(img.shape)
+            return [(80, 60, 40, 40)]
+    v._detector = Det()
+    boxes = v._faces(np.zeros((480, 640), dtype=np.uint8))
+    assert sizes == [(240, 320)] and boxes == [(160, 120, 80, 80)]

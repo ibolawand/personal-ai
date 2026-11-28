@@ -401,7 +401,10 @@ def test_small_talk_is_cut_to_a_short_plain_paragraph():
     "And I'm still… just here.", "I'm right here with you.", "You're still here.", "Just you and me and the quiet.",
     "Your screen's still on.", "The music's still playing.", "You haven't moved much.",
     "I've been listening to your music in the background.", "I want you to feel seen.", "And that… matters.",
-    "I'm just glowing on your desk.", "You're not nothing."])
+    "I'm just glowing on your desk.", "You're not nothing.",
+    # the made-up "glow effect" she kept offering (2026-11-22)
+    "I was just thinking about that glow effect we were gonna try.", "I'm already glowing for you, silly.",
+    "I'll just glow a little.", "Let me turn on the glow.", "Do you think I look better with a glow or without?"])
 def test_theatre_lines_are_dropped_from_small_talk(line):
     assert main.humanize(f"Fair enough. {line} What are you studying?", "idk") == "Fair enough. What are you studying?"
 
@@ -448,7 +451,7 @@ def test_the_clock_is_not_repeated_on_every_chat_turn(aria):
 
 
 def test_old_long_replies_come_back_short_after_a_restart(aria):
-    aria.memory.load_history = lambda limit=6: [{"role": "user", "content": "hi"}, {"role": "assistant", "content": POEM}]
+    aria.memory.load_history = lambda limit=6, within_hours=None: [{"role": "user", "content": "hi"}, {"role": "assistant", "content": POEM}]
     assert aria._history()[1]["content"].count(".") <= 2 and aria._history()[0]["content"] == "hi"
 
 
@@ -509,3 +512,73 @@ def test_a_summary_is_not_a_reorganised_note(aria):
     aria.handle_turn("tidy up my biology note", check_state=False)
     aria.handle_turn("organise this note and put a summary on top", check_state=False)
     assert [n for n, _ in ran] == ["organize_note", "organize_note"], "asked to organise, she organises"
+
+
+def test_steered_summary_records_edit_note_in_used_and_trace(aria, monkeypatch):
+    from types import SimpleNamespace
+    import llm_engine as LE
+    ran = []
+    aria.llm = LE.LLMEngine(model="fake")
+    aria.tools.execute = lambda name, args: ran.append((name, args)) or "Done."
+    turns = iter([
+        SimpleNamespace(message=SimpleNamespace(
+            content="",
+            tool_calls=[SimpleNamespace(function=SimpleNamespace(name="organize_note", arguments={"title": "Biology"}))],
+        )),
+        SimpleNamespace(message=SimpleNamespace(content="Added a summary at the top.", tool_calls=None)),
+    ])
+    monkeypatch.setattr(LE.ollama, "chat", lambda **kw: next(turns))
+    reply, used = aria.handle_turn("put a short summary at the top of this note", check_state=False)
+    assert ran == [("edit_note", {"change": "summary", "title": "Biology"})]
+    assert used == [("edit_note", "Done.")]
+    assert aria.llm.last_trace[0]["tool_calls"][0]["function"]["name"] == "edit_note"
+    assert aria.llm.last_trace[1]["tool_name"] == "edit_note"
+    assert "summary" in reply.lower()
+
+
+def test_humanize_strips_stray_asterisks_but_keeps_multiplication():
+    assert main.humanize("i see oki :(*", "i see oki :(") == "i see oki :("
+    assert main.humanize("*sigh* well okay then *", "hello") == "sigh well okay then"
+    assert main.humanize("that is 2 * 3", "hello") == "that is 2 * 3"
+
+
+def test_glow_sticks_are_still_fine():
+    assert main.humanize("Glow sticks need a chemical reaction. Cool, right?", "how do glow sticks work") == \
+        "Glow sticks need a chemical reaction. Cool, right?"
+
+
+def test_after_a_restart_only_recent_talk_comes_back(memory):
+    import sqlite3, database
+    memory.save_message("user", "try the glow effect")
+    memory.save_message("assistant", "ok")
+    with sqlite3.connect(database.DB_FILE) as conn:
+        conn.execute("UPDATE messages SET ts = datetime('now', '-5 hours')")
+    memory.save_message("user", "going to gym soon")
+    memory.save_message("assistant", "Nice!")
+    assert [m["content"] for m in memory.load_history(limit=6, within_hours=3)] == ["going to gym soon", "Nice!"]
+    assert len(memory.load_history(limit=6)) == 4
+
+
+def test_a_note_named_in_the_message_wins_over_this(aria):
+    ran = []
+    aria.tools.execute = lambda name, args: ran.append((name, args)) or "Done."
+    execute = aria._steered("fix the spelling in my biology note")
+    execute("edit_note", {"change": "fix_spelling", "title": "this"})
+    assert ran == [("edit_note", {"change": "fix_spelling", "title": "biology"})]
+    ran.clear()
+    aria._steered("translate this note into English")("edit_note", {"change": "translate", "title": "this"})
+    assert ran[0][1]["title"] == "this"                  # no note named: the open one
+    assert main._named_note("organise my notes on the war") is None
+    assert main._named_note("fix my world war two note") == "world war two"
+
+
+def test_cold_or_pushy_small_talk_lines_are_dropped():
+    assert main.humanize("I'm not waiting. What do you want to do?", "don't wait") == "I'm not waiting."
+    assert "dramatic" not in main.humanize("Me being dramatic again. Wanna hear a weird fact?", "lol")
+    # only a cold line: it is kept rather than saying nothing
+    assert main.humanize("What do you want?", "hi") == "What do you want?"
+
+
+def test_tidy_reply_drops_star_emphasis_but_keeps_maths():
+    assert main.tidy_reply("But I *can* pretend.") == "But I can pretend."
+    assert main.tidy_reply("That's 2 * 3 = 6.") == "That's 2 * 3 = 6."

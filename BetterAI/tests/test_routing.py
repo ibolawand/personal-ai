@@ -14,7 +14,7 @@ class Any:
 def tools():
     a = Any()
     return ToolEngine(spotify=a, arduino=a, vision=a, ha=a, reminders=a, focus=a, screen=a, laptop=a, files=a,
-                      notion=a, memory_note=a, activity=a, weather=a, undo=a, recall=a, health=a, posture=a, quiz=a, face_learner=lambda name='': 'ok', mail=a, untis=a)
+                      notion=a, memory_note=a, activity=a, weather=a, undo=a, recall=a, health=a, posture=a, quiz=a, face_learner=lambda name='': 'ok', mail=a, untis=a, dev=a)
 
 
 def names(tools, text, recent=()):
@@ -36,6 +36,15 @@ def names(tools, text, recent=()):
     ("write an email to Mr Huber saying I'm sick", "draft_mail"), ("archive that email", "archive_mail"),
     ("mark the mail from Sara as read", "mark_mail_read"), ("remind me to answer that email tomorrow", "mail_todo"),
     ("turn that email into an event", "mail_to_event"), ("always tell me when Sara emails", "mark_sender_important"),
+    ("turn on your desk lamp", "mynotion_room"),
+    ("play a little tune on the piano", "mynotion_room"),
+    ("pet the cat in your room", "mynotion_room"),
+    ("what's the git status of this repo?", "git_status"),
+    ("show me the git diff", "git_diff"),
+    ("commit my changes with message fix typo", "git_commit"),
+    ("stash my uncommitted changes", "git_stash"),
+    ("is anything running on port 5173?", "dev_status"),
+    ("what video is playing in firefox?", "media_status"),
 ])
 def test_the_needed_tool_is_offered(tools, text, needed):
     assert needed in names(tools, text)
@@ -120,3 +129,87 @@ def test_dropped_arguments_are_logged(monkeypatch):
     t.execute("undo_last", {"list_name": "shopping"})
     t.execute("calculate", {"expression": "1 + 1"})
     assert problems == [("dropped_arg", "undo_last: list_name")]
+
+
+def test_parse_piano_notes_and_mynotion_room_tool():
+    from Engines.Tool_Engine import ToolEngine, parse_piano_notes
+
+    assert parse_piano_notes("C4, E4, G4") == [0, 4, 7]
+    assert parse_piano_notes("0, 23, 99, -2") == [0, 23, 23, 0]
+    assert parse_piano_notes("") == [0, 4, 7, 11]
+
+    calls = []
+    t = ToolEngine(notion=Any(), on_room=lambda action, keys=None: calls.append((action, keys)) or f"Done {action}.")
+    assert t.execute("mynotion_room", {"action": "lamp_on"}) == "Done lamp_on."
+    assert t.execute("mynotion_room", {"action": "piano", "keys": "C4,E4,G4"}) == "Done piano."
+    assert calls == [("lamp_on", None), ("piano", "C4,E4,G4")]
+
+
+def test_weather_is_routed_only_on_weather_queries_not_banter_or_exams(tools):
+    assert "get_weather" not in names(tools, "wow really? on sunday no exam?")
+    assert "get_weather" not in names(tools, "yh true")
+    assert "get_weather" in names(tools, "do I need a jacket tomorrow?")
+    assert "get_weather" in names(tools, "is it raining outside?")
+
+
+def test_gibberish_after_tool_turn_stays_tool_free_while_real_follow_up_keeps_tools(aria):
+    aria._recent.append([
+        {"role": "user", "content": "any events tomorrow?"},
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "get_events", "arguments": {}}}]},
+        {"role": "tool", "tool_name": "get_events", "content": "Nothing tomorrow."},
+        {"role": "assistant", "content": "Nothing tomorrow."},
+    ])
+    # Gibberish / casual agreement right after a tool turn must NOT run spurious tools (e.g. list_reminders)
+    ran = []
+    aria.tools.execute = lambda name, args: ran.append(name) or "should not run"
+    aria.llm.replies = [("Haha what was that?", [("list_reminders", "Not needed: Lala is just chatting. Answer in words.")])]
+
+    def fake_chat_with_tools(prompt, history, system_prompt, schemas, execute, **kw):
+        res = execute("list_reminders", {})
+        return ("Haha what was that?", [("list_reminders", res)])
+
+    aria.llm.chat_with_tools = fake_chat_with_tools
+    reply, used = aria.handle_turn("please sdsadasd", check_state=False)
+    assert ran == []
+    assert used == []
+
+    # A real follow-up ("what about friday?") still runs tools
+    reply2, used2 = aria.handle_turn("what about friday?", check_state=False)
+    assert ran == ["list_reminders"]
+
+
+def test_long_chat_history_keeps_12_turns_compacts_old_tools_and_folds_follow_ups(aria):
+    for i in range(8):
+        aria._recent.append([
+            {"role": "user", "content": f"q{i}"},
+            {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "read_active_code", "arguments": {}}}]},
+            {"role": "tool", "tool_name": "read_active_code", "content": f"code {i}"},
+            {"role": "assistant", "content": f"a{i}"},
+        ])
+    # Follow-up bubble folds into the last turn instead of evicting q0
+    aria.remember_said("also one more thought")
+    assert len(aria._recent) == 8
+    assert aria._recent[-1][-1] == {"role": "assistant", "content": "also one more thought"}
+
+    hist = aria._history()
+    # Early turn (q0) keeps user/assistant text but strips bulky tool traces; recent turn (q7) keeps tool traces
+    assert {"role": "user", "content": "q0"} in hist
+    assert {"role": "assistant", "content": "a0"} in hist
+    assert not any(m.get("role") == "tool" and m.get("content") == "code 0" for m in hist)
+    assert any(m.get("role") == "tool" and m.get("content") == "code 7" for m in hist)
+
+
+def test_active_code_note_triggers_on_camelcase_identifier(aria, tmp_path, monkeypatch):
+    import Engines.Activity as Act
+    import Engines.AppContext as AC
+
+    proj = tmp_path / "GardenApp"
+    proj.mkdir()
+    f = proj / "Plot.java"
+    f.write_text("public class Plot { public void removePlot() { this.garden = null; } }\n")
+    monkeypatch.setattr(Act, "active_window", lambda: ("jetbrains-idea", "GardenApp – Plot.java"))
+    monkeypatch.setenv("FILE_ROOTS", str(tmp_path))
+
+    note = aria._active_code_note("the removePlot why does just set it to null?")
+    assert "Plot.java (Java)" in note
+    assert "this.garden = null;" in note

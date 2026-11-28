@@ -11,6 +11,7 @@ WebUntis API: JSON-RPC (/WebUntis/jsonrpc.do) for the login and the timetable, a
 import base64
 import datetime as dt
 import os
+import threading
 import time
 
 try:
@@ -82,61 +83,99 @@ def _names(items, key="name"):
 
 
 class Untis:
-    def __init__(self, session=None, today=dt.date.today, server=SERVER, school=SCHOOL):
+    def __init__(self, session=None, today=dt.date.today, server=None, school=None):
         if session is None:
             import requests
             session = requests.Session()
-        self.http, self.today, self.server, self.school = session, today, server, school
+            session.headers.update({"Accept": "application/json"})
+        self.http, self.today = session, today
+        self.server = server or os.environ.get("UNTIS_SERVER", SERVER)
+        self.school = school or os.environ.get("UNTIS_SCHOOL", SCHOOL)
         self._sid = None
         self._me = None                 # {"id", "type"} of the logged-in student
         self._cache = {}
+        self._lock = threading.RLock()
 
     # ── talking to WebUntis ──
 
     def _cookies(self):
         return {"JSESSIONID": self._sid, "schoolname": '"_' + base64.b64encode(self.school.encode()).decode() + '"'}
 
-    def _rpc(self, method, params, retry=True):
-        if self._sid is None and method != "authenticate":
-            self._login()
-        r = self.http.post(f"https://{self.server}/WebUntis/jsonrpc.do", params={"school": self.school},
-                           json={"id": "aria", "method": method, "params": params, "jsonrpc": "2.0"},
-                           cookies=self._cookies() if self._sid else None, timeout=15)
+    def _reset_session(self):
+        """Drop stale session state and any cookies the server set on an HTML login redirect."""
+        self._sid = None
+        self._me = None
+        cookies = getattr(self.http, "cookies", None)
+        if hasattr(cookies, "clear"):
+            try:
+                cookies.clear()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _parse_json(r):
         data = r.json()
-        err = data.get("error")
-        if err:
-            if err.get("code") == -8520 and retry:          # the session ran out: log in again once
-                self._sid = None
+        if not isinstance(data, dict):
+            raise ValueError("WebUntis returned non-object JSON")
+        return data
+
+    def _rpc(self, method, params, retry=True):
+        with self._lock:
+            if self._sid is None and method != "authenticate":
+                self._login()
+            r = self.http.post(f"https://{self.server}/WebUntis/jsonrpc.do", params={"school": self.school},
+                               json={"id": "aria", "method": method, "params": params, "jsonrpc": "2.0"},
+                               cookies=self._cookies() if self._sid else None, timeout=15)
+            try:
+                if getattr(r, "status_code", 200) in (401, 403):
+                    raise ValueError("not logged in")
+                r.raise_for_status()
+                data = self._parse_json(r)
+            except ValueError:                              # HTML login/error page instead of JSON
+                if not retry or method == "authenticate":
+                    raise
+                self._reset_session()
                 return self._rpc(method, params, retry=False)
-            if method == "authenticate":
-                raise LoginError(err.get("message"))
-            raise RuntimeError(f"WebUntis {method}: {err.get('message')}")
-        return data.get("result")
+            err = data.get("error")
+            if err:
+                if err.get("code") == -8520 and retry:      # the session ran out: log in again once
+                    self._reset_session()
+                    return self._rpc(method, params, retry=False)
+                if method == "authenticate":
+                    raise LoginError(err.get("message"))
+                raise RuntimeError(f"WebUntis {method}: {err.get('message')}")
+            return data.get("result")
 
     def _login(self):
-        login = load_login()
-        if not login:
-            raise LoginError(NOT_SET_UP)
-        user, password = login
-        res = self._rpc("authenticate", {"user": user, "password": password, "client": "Aria"})
-        self._sid = res["sessionId"]
-        self._me = {"id": res["personId"], "type": res["personType"]}
+        with self._lock:
+            login = load_login()
+            if not login:
+                raise LoginError(NOT_SET_UP)
+            self._reset_session()
+            user, password = login
+            res = self._rpc("authenticate", {"user": user, "password": password, "client": "Aria"})
+            if not isinstance(res, dict) or not res.get("sessionId"):
+                raise ValueError("WebUntis authenticate returned no session")
+            self._sid = res["sessionId"]
+            self._me = {"id": res["personId"], "type": res["personType"]}
 
     def _rest(self, path, params, retry=True):
-        if self._sid is None:
-            self._login()
-        r = self.http.get(f"https://{self.server}/WebUntis/api/{path}", params=params, cookies=self._cookies(),
-                          timeout=15)
-        try:
-            if getattr(r, "status_code", 200) in (401, 403):
-                raise ValueError("not logged in")
-            r.raise_for_status()
-            return (r.json() or {}).get("data") or {}
-        except ValueError:                                  # a login page instead of JSON: the session ran out
-            if not retry:
-                raise
-            self._sid = None
-            return self._rest(path, params, retry=False)
+        with self._lock:
+            if self._sid is None:
+                self._login()
+            r = self.http.get(f"https://{self.server}/WebUntis/api/{path}", params=params, cookies=self._cookies(),
+                              timeout=15)
+            try:
+                if getattr(r, "status_code", 200) in (401, 403):
+                    raise ValueError("not logged in")
+                r.raise_for_status()
+                data = self._parse_json(r)
+                return data.get("data") or {}
+            except ValueError:                              # a login page instead of JSON: the session ran out
+                if not retry:
+                    raise
+                self._reset_session()
+                return self._rest(path, params, retry=False)
 
     def _cached(self, key, fetch):
         hit = self._cache.get(key)
@@ -313,7 +352,7 @@ class Untis:
         for e in self._exams():
             day = _date(e["examDate"])
             subject = (e.get("subject") or "").strip()
-            if not subject or (day - today).days > days:
+            if not subject or not (0 <= (day - today).days <= days):
                 continue
             out.append({"id": f"{e['examDate']}-{subject}-{e.get('startTime') or 0:04d}", "subject": subject,
                         "kind": e.get("examType") or e.get("name") or "Test", "date": day,

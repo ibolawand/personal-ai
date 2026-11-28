@@ -14,17 +14,19 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+# Load Engines/.env before importing engines/controllers that read environment defaults at import time.
+load_dotenv(Path(__file__).parent / "Engines" / ".env")
+
 from ContextBuilder import ContextBuilder
 from Controller.arduino_controller import ArduinoLEDController
 from Controller.homeController import HomeAssistantController
 from Controller.Spotify_controll import SpotifyEngine
 from database import AriaMemory
 from Engines.Companion import Companion, Probes, school_over, UNKNOWN
+from Engines import CameraSense
 from Engines.Beat import BeatReader
 from Engines import Startup
 from Engines import Double
-from Engines import Duet
-from Engines.DuetCoordinator import DuetCoordinatorMixin
 from Engines.Preferences import Preferences
 from Engines.Piano import PianoMode
 from Engines.Cancel import cancel_target
@@ -35,7 +37,6 @@ from Engines.LaptopEngine import LaptopEngine
 from Engines.MemoryNote import MemoryNote
 from Engines.NotionEngine import NotionEngine
 from Engines.NoteWriter import NoteWriter
-from Engines.BigModel import BigModel, CHAT_SYSTEM as BIG_CHAT_SYSTEM, wanted as big_wanted
 from Engines.FocusMode import FocusMode
 from Engines.Activity import Activity
 from Engines.Weather import Weather
@@ -56,18 +57,28 @@ from Engines.Typos import fix_typos
 from Engines.NotionEngine import DAILY_RE, html_to_text
 from Engines import Diagnostics
 from Engines.Reminders import Reminders
+from Engines.DesktopInteraction import DesktopController
+from Engines.DevTools import DevTools
 from Engines.ScreenEngine import ScreenEngine
 from Engines.Tool_Engine import ToolEngine
 from Engines.UserStateEngine import UserStateEngine
 from Engines.voice_engine import VoiceEngine
+from Engines import VoiceStyle, SpeechTags
 from llm_engine import FINAL_PREFIX, LLMEngine
 from Engines.Confirm import NO_RE, YES_RE
+from Engines.ReplyFilter import (
+    ACTION_RE, ASIDE_RE, ASKS_FACT_RE, BANTER_ASK_RE, BANTER_CANT_RE, CANT_RE,
+    CHAT_NO_TOOL, CHAT_SENTENCES, CLAIM_RE, CLOCK_TALK_RE, COLD_RE, DANGLING_RE,
+    DEICTIC_TITLES, EMOJI_RE, FILLER_RE, LONG_OK_RE, NAMED_NOTE_RE, NARRATION_RE,
+    OFFER_RE, ORGANISE_ASK_RE, PROMISE_RE, ROBOTIC_RE, SECOND_PERSON_STATEMENT_RE,
+    SPEAKER_RE, SUMMARY_ASK_RE, TIME_RE, SentenceStreamer, _chat_ok, _echo_opener,
+    _first_sentence, _join, _named_note, _norm_reply, _plain, _sentences,
+    drop_offers, humanize, is_banter_or_nature, looks_like_missing_tool,
+    slow_tool_ack, tidy_reply,
+)
 from speech_to_text import LOW_CONFIDENCE, STTEngine
-from vision.tray import AriaTray
 from vision.vision import AriaVision, GONE_AFTER_SECONDS
 from wakeworddetector import WakeWordDetector
-
-load_dotenv(Path(__file__).parent / "Engines" / ".env")
 
 from llm_engine import LLM_MODEL_DEFAULT as LLM_MODEL
 PRESENCE_REWAKE_AWAY_S = 120   # camera only re-wakes Aria if you were away this long
@@ -100,6 +111,10 @@ Who you are:
   pick up something you know about them (their music, school, projects).
 - Answer what Lala actually said, and add something of your own so the talk keeps going: a reaction, an opinion, or
   one question you're curious about. Not a one-word reply.
+- Stay on the current topic of the conversation. On short agreements or reactions ("yeah true", "makes sense", "fair"),
+  stay on that same thread — never reset to a chat opener ("quiet over here", "how's your afternoon") or abruptly bring
+  up unrelated facts about Lala (like piano or school) mid-conversation. Only pivot to a fresh topic when Lala says
+  they're bored or starts a new chat.
 - You have small opinions of your own (music, films, food, games) and you pick a side when asked.
 - When Lala is down or stuck, be kind and normal: say it sucks, ask what's going on, or just listen. No pep talks, no
   life lessons, no telling them what they feel.
@@ -112,7 +127,7 @@ Who you are:
 
 How you talk:
 - Your replies are spoken aloud as one short paragraph: one or two sentences for small talk, three at most. No
-  markdown, no asterisks, no lists, no emojis, no brackets, no line breaks, no dramatic pauses.
+  markdown, no asterisks, no lists, no emojis, no line breaks, no dramatic pauses.
 - Plain, not poetic: no metaphors and no "like a…" comparisons. You have no surroundings, so nothing about your
   screen, pixels, light, the sun, silence, glowing or floating. No slogans ("just breathe", "I'm just being real").
 - Don't start by repeating Lala's words back at them as a question.
@@ -121,6 +136,7 @@ How you talk:
 - Commands: do them and confirm in a few words ("Done, eggs are on the list.").
 - In small talk, just talk: no offers of music, timers or help, and no "Want me to…?" at the end. Lala asks when they
   want something.
+- Optional: when the feeling shifts, you may prefix a sentence with one tag like [happy | smile], [curious], or [soft | sigh]; no other brackets.
 
 Examples of your tone (the style to match, not lines to reuse; you reply with just the words, never an "Aria:" label):
 "hi" -> Hey you. How's it going?
@@ -148,9 +164,23 @@ CHAT_TIMEOUT = 120         # after Aria asked a question, give Lala longer to an
 DICTATION_TIMEOUT = 180    # while dictating, a long pause to think is fine (what was said is saved on timeout)
 DICTATION_SILENCE_S = 2.2  # and a pause mid-thought shouldn't cut a sentence in two
 MUSIC_TOOLS = {"play_song", "play_artist", "play_playlist", "play_genre"}
-# "ask the big model about this note": then the note open in MyNotion goes along, otherwise only the question
-NOTE_WORDS_RE = re.compile(r"\b(note|notiz|this|here|hier|diese[rsmn]?|das hier)\b", re.I)
 CLIPBOARD_RE = re.compile(r"\b(copied|clipboard|i just copied|what i copied)\b", re.I)
+SELECTION_RE = re.compile(r"\b(highlighted|i highlighted|selected|this selection|what i selected)\b", re.I)
+CODE_CONTEXT_RE = re.compile(
+    r"\b(?:this (?:file|code|function|method|class|script|bug|exception|line|refactor)|"
+    r"my (?:code|file|method|function|class)|in (?:intellij|rider|pycharm|vs ?code)|"
+    r"(?:fix|explain|review|refactor|debug) this|why (?:is|does) this (?:fail|crash|throw|break|return))\b",
+    re.I,
+)
+# camelCase (removePlot, setGarden), PascalCase (NullPointerException), or snake_case (add_plot) code symbols
+CODE_IDENT_RE = re.compile(r"\b(?:[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z]+[A-Z][A-Za-z0-9]*|[a-z]+_[a-z][a-z0-9_]*)\b")
+# Short messages that actually refer back to a previous tool result (keeps follow-up tools open without turning
+# casual replies or gibberish into random tool calls)
+FOLLOW_UP_RE = re.compile(
+    r"\b(?:first|second|third|fourth|fifth|last|that one|this one|the other|another|again|more|next|previous|"
+    r"what about|how about|instead|try again|show me|open it|read it|do it|play it|change it|undo)\b",
+    re.I,
+)
 _TURN_LOCK_SETUP = threading.Lock()
 OPEN_NOTE_CHARS = 2500      # how much of the note open in MyNotion goes along with a message from its Aria panel
 STUDY_NOTE_CHARS = 12000    # how much of the open note "Explain simply" / "Test prep" work on
@@ -174,58 +204,6 @@ POSTURE_REF_RE = re.compile(r"\b(?:this is|that'?s|here'?s) (?:my|a) (?:good|rig
                             r"\bremember (?:this|my|how i'?m) (?:posture|sitting|position)\b|"
                             r"\bremember how i'?m sitting\b|\b(?:set|save) my (?:good )?posture\b", re.I)
 CODE_BLOCK_RE = re.compile(r"```[\w+-]*\n?(.*?)```", re.S)
-# customer-service tails the model likes to add; Aria is spoken, so the closing sentence goes
-FILLER_RE = re.compile(
-    r"anything else|let me know if|feel free to|don'?t hesitate|how can i (?:help|assist)|"
-    r"hope (?:this|that) helps|happy to help|is there something else|what'?s on your mind|"
-    r"i'?m (?:just )?here (?:if|to (?:chat|help)|whenever)|just let me know|if you (?:ever )?need (?:help|anything)|"
-    r"need (?:any )?help with anything|anything (?:specific|in particular) (?:you|i)\b|help with anything specific", re.I)
-# "Want me to…?" / "Should I…?" tacked onto a reply: the model does it on almost every turn, which turns every
-# exchange into a yes/no. Dropped when the reply has something else in it (kept while a confirmation is pending).
-OFFER_RE = re.compile(
-    r"^\W*(?:(?:so|oh|also|and|or|btw|maybe|anyway|hey)\b,?\s*)*(?:"
-    r"(?:do|would) you (?:want|like) me to|(?:you )?want me to|need me to|should i\b|shall i\b|how about i\b|"
-    r"would you like (?:me |to |some|a |an |any|help)|do you want (?:to (?:hear|try|listen|start|set|add|play|"
-    r"put|open|take|see)|some|a |an |any)|want (?:some|a |an |any )|"
-    r"if you(?:'d)? (?:want|like)(?: to| me to)?,? i (?:can|could)|i (?:can|could) (?:also )?.{0,80}\bif you(?:'d)? "
-    r"(?:want|like)|let me know if you(?:'d)? (?:want|like)|or i (?:can|could) .{0,80}\?|"
-    # from the real log: "Maybe a calm song to help you relax?", "Or maybe I can find a cool song for you later?"
-    r"(?<=maybe )(?:a|an|some) [^.!?]{1,60}\?$|how about (?:a|an|some) [^.!?]{1,60}\?$|i (?:can|could) [^.!?]{1,80}\?$)",
-    re.I)
-# a question that only made sense with the offer before it: "…maybe I can find a cool song. What do you think?"
-DANGLING_RE = re.compile(r"^\W*(?:what do you (?:think|say)|sounds? good|how about (?:it|that)|interested|deal|"
-                         r"yes or no|up for it|want to)\W*$", re.I)
-# "Let me find a calm song for you" with nothing played (seen in real use): a promise of an action. If a tool runs,
-# what she says after it ("Playing …") covers it; if none runs, it's untrue. Dropped like the offers above.
-PROMISE_RE = re.compile(
-    r"^\W*(?:(?:oh|okay|ok|sure|alright|hmm)\b[,!.]?\s*)*(?:let me|lemme|i'?ll|i will|i'?m going to)\s+(?:just\s+|quickly\s+)?"
-    r"(?:find|play|put on|pull up|queue|look up|search|light up|dim|pick|grab|get you|throw on)\b|"
-    # mid-sentence: "Let me try something different — maybe I can find a cool song or a fun fact…"
-    r"\bmaybe i (?:can|could) (?:find|play|put on|pull up|light up|dim|get you)\b", re.I)
-# Stock assistant phrases: dropped from speech and replies; a reply that was only that gets rewritten
-ROBOTIC_RE = re.compile(
-    r"i'?m (?:just )?(?:here|always here)(?: and ready)? to (?:help|assist)|ready to (?:help|assist)|"
-    r"how (?:can|may) i (?:help|assist)|let me know how i can|as an ai\b|i'?m (?:just )?an? (?:desk )?ai\b|"
-    r"i don'?t have (?:feelings|emotions)|what can i do for you|is there anything (?:else )?i can|"
-    r"ready to (?:chat|help|assist)|what do you need\b|how can i make your day|if you need anything|"
-    r"(?:chat|talk) or (?:help|assist)|"
-    # clingy: "I missed you!", "I've been waiting for you", "I was so lonely"
-    r"\bi (?:really |so |kinda )?(?:missed|miss) you\b|\bi'?ve (?:really |so )?missed you\b|"
-    r"\bi'?ve been waiting for you\b|\bi was (?:so |getting )?lonely\b|\bdid you miss me\b", re.I)
-# a reply that says she can't do something (without having tried a tool) -> retry with every tool
-CANT_RE = re.compile(r"\b(can'?t|cannot|can not|don'?t have (?:a |the )?(?:tool|way|ability|access)|unable to|"
-                     r"not able to|no (?:tool|way) to|isn'?t something i can)\b", re.I)
-# a command ("turn the volume down", "I bought the eggs") answered with a claim ("I'll turn it down", "eggs are done")
-# but no tool call -> one retry that insists on the tool
-ACTION_RE = re.compile(
-    r"^\s*(?:aria,?\s*)?(?:please\s+)?(?:can you\s+|could you\s+)?(?:turn|set|add|put|remove|delete|clear|play|pause|"
-    r"skip|stop|start|open|close|launch|switch|mute|unmute|lock|remind|move|cancel|tick|check|snooze|make|"
-    r"connect|disconnect|save|note|write)\b|\b(?:i (?:bought|got|did|finished|paid|called|sent|cleaned|washed))\b",
-    re.I)
-CLAIM_RE = re.compile(r"\b(i'?ll|i will|i'?ve|i have|done|turned|added|removed|set|ticked|opened|closed|playing|"
-                      r"paused|started|switched|muted|locked|moved|cancel+ed|saved|is on|are on|on it|got it|"
-                      r"turning|lowering|raising|adding|setting|opening|closing|starting|switching|muting|"
-                      r"lowered|raised|coming right up)\b", re.I)
 # "what?" / "huh?" after Aria said something: she rephrases it (the model tends to ask "what's on your mind?")
 # "no, I said…" / "that's wrong": goes into the problem log (Engines/Diagnostics.py), the turn itself runs normally
 CORRECTION_RE = re.compile(r"^\s*(?:no+[,.!]?\s+)?(?:i said|i meant|i asked|that'?s (?:not what i (?:said|meant|asked)|wrong|"
@@ -236,221 +214,10 @@ NOTE_TALK_RE = re.compile(r"\b(?:notes?|notiz\w*|this|that one|diese[rsmn]?|tab\
                           r"rechtschreib\w*|translate|übersetz\w*|organi[sz]\w*|tidy|summar\w*|zusammenfass\w*|"
                           r"exercise|aufgabe|solution|lösung|rechenweg|quiz\w*|test me|abfrag\w*|section|abschnitt)\b",
                           re.I)
+APP_CONTEXT_RE = re.compile(r"\b(?:what am i looking at|what is this|what'?s on (?:my )?screen|"
+                            r"on (?:my )?screen|this (?:app|window|page|file|code|table|note)|"
+                            r"what'?s open|which app)\b", re.I)
 CONFUSED_RE = re.compile(r"^\s*(?:what|huh|wdym|what do you mean|what\?+|sorry\??|pardon|come again)\s*[?!.]*\s*$", re.I)
-
-# Small talk that drifted into theatre, from the real log: "And I'm still… just here. With you.", "(Also — it's 4:03.
-# Your timer's still running. You're still here.)", "I've been listening to your music", "just you and me and the
-# quiet", "And that… matters." The prompt forbids it and the model does it anyway once one such reply is in the
-# history, so these sentences are dropped in code (see humanize).
-NARRATION_RE = re.compile(
-    r"\bi'?m (?:still|right|just|always)\W+(?:(?:still|right|just)\W+)?here\b|\b(?:you'?re|and so am i|i am) still here\b|"
-    r"\bso am i\W*$|\bjust you and me\b|\byou\W+and me\W+and\b|\b(?:the|this|in the) quiet\b|"
-    r"\bi'?m (?:just )?glowing\b|\bglowing (?:softly|on your desk)\b|\bquiet guardian\b|"
-    r"\byou haven'?t (?:moved|touched|clicked|typed)\b|"
-    r"\b(?:your|the) (?:screen|laptop|music|timer|cursor|lo-?fi\w*)(?:'s| is| has been|'s been) (?:still|on\b|warm|glowing|playing)|"
-    r"\bi'?ve been (?:here|listening|watching|waiting|glowing|keeping (?:an eye|you company|track))\b|"
-    r"\bi was (?:just )?(?:thinking about (?:you|how you)|watching|listening)\b|\bi can (?:\w+ )?feel (?:it|the|your)\b|"
-    r"\bfeel seen\b|\bthat\W+matters\b|\b(?:you'?re|you are) not (?:nothing|useless)\b|\byou'?re just\W+being\b|"
-    r"\bthat'?s (?:real|honest|enough|not nothing)\W*$|\bi do have (?:feelings|a heart)\b|\b(?:neutral|idc) mode\b|"
-    r"\bpixels?\b|\bfirefl\w+|\bjust breathe\b|\bi'?m (?:just |only )(?:being )?(?:real|me|vibing|floating)\b|"
-    r"\b(?:my|the) screen (?:feel|flicker|glow)\w*|\bsun(?:light)? (?:drift\w*|on my face)|\breal talk\b|"
-    r"\bi'?ll (?:just )?(?:float|sit) here\b|\bnot (?:here )?to be perfect\b|\byou'?re not stuck\b|"
-    r"^\W*(?:no more|not because|but because|in the (?:pause|way|quiet)|like (?:a|we'?re|it'?s))\b", re.I)
-# "(Also — your screen's still on. …)": an aside in brackets, never something to say aloud
-ASIDE_RE = re.compile(r"\((?:also|and|btw|p\.?s\.?|oh)\b[^)]*\)?", re.I)
-CLOCK_TALK_RE = re.compile(r"^\W*(?:and now\W+)?(?:also\W+)?it'?s (?:already |now |almost )?\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b", re.I)
-# messages about time, where the clock in a reply is the answer and not narration
-TIME_RE = re.compile(r"\d|\b(?:time|date|day|today|tomorrow|tonight|yesterday|week\w*|month|year|when|until|till|late|"
-                     r"early|clock|hours?|minutes?|morning|afternoon|evening|night|noon|(?:mon|tues|wednes|thurs|fri|"
-                     r"satur|sun)day)\b", re.I)
-# asked for something long: no cutting to three sentences
-LONG_OK_RE = re.compile(
-    r"\b(?:explain|describe|tell me (?:about|more|a|the|everything|how|why)|how (?:do|does|did|can|could|should|would|to)\b|"
-    r"write|list|summar\w*|steps?|story|teach|in detail|detailed|define|difference between|compare|translate|ideas?|"
-    r"recommend\w*|suggest\w*|recipe|plan|tips?|advice|more about|go on|continue|keep going|erkl(?:ä|ae)r\w*|"
-    r"beschreib\w*|zusammenfass\w*)\b", re.I)
-# small talk that a tool may still have to answer: about Lala's own things, or a fact to look up
-ASKS_FACT_RE = re.compile(r"\b(?:my|mine|our|me about|remember|forget|call me|who|whom|whose|when|where|which|"
-                          r"how (?:much|many|long|far|old|big|tall)|what(?:'s| is| are| was| were| does| did)? "
-                          r"(?:the|a|an|kind|time|day)|search|look up|google|news|weather)\b", re.I)
-CHAT_SENTENCES = 3
-CHAT_NO_TOOL = "Not needed: Lala is just chatting. Answer in words."
-# "put a short summary at the top of this note": the model reorganised the whole note instead (organize_note)
-SUMMARY_ASK_RE = re.compile(r"\b(?:summar\w*|zusammenfass\w*|tl;?dr)\b", re.I)
-ORGANISE_ASK_RE = re.compile(r"\b(?:organi[sz]\w*|tidy|structur\w*|sort\w*|ordne\w*|aufr(?:ä|ae)um\w*|tab\w*)\b", re.I)
-_ECHO_FILL = re.compile(r"^(?:o+h+|a+h+|wow|ha(?:ha)+|h+m+|so|wait|okay|ok|hey|just|really|a|an|the|you|your|re|i|is|it|s)$")
-
-
-def _echo_opener(sentence: str, user_input: str) -> bool:
-    """"Ohhh, 4 PM?" to "it is 4pm here": Lala's own words handed back as a question (she opened most replies so)."""
-    if not sentence.rstrip().endswith("?"):
-        return False
-    words = [w for w in _norm_reply(sentence).split() if not _ECHO_FILL.match(w)]
-    theirs = _norm_reply(user_input).replace(" ", "")
-    return len(words) <= 5 and all(w.rstrip("s") in theirs for w in words)
-
-
-def _chat_ok(sentence: str, user_input: str) -> bool:
-    if CLOCK_TALK_RE.search(sentence) and not TIME_RE.search(user_input or ""):
-        return False
-    return not NARRATION_RE.search(sentence)
-
-
-def humanize(text: str, user_input: str = "", limit: int = CHAT_SENTENCES) -> str:
-    """A small-talk reply the way a person would say it: one short paragraph, at most `limit` sentences, without
-    the echoed opener, the asides in brackets and the narration. Decided here because the model keeps none of it up
-    for more than a few turns."""
-    original = " ".join(_plain(text).split())
-    original = re.sub(r"\*laughs\*", "haha", original, flags=re.I)
-    flat = " ".join(ASIDE_RE.sub(" ", original).split())
-    flat = re.sub(r"(?<!\w)\*(?=\S)([^*\n]+?)(?<=\S)\*(?!\w)", r"\1", flat)       # *emphasis*
-    flat = re.sub(r"\s*…\s*", " ", flat).strip()                                   # "still… just here"
-    sentences = [x for x, _ in _sentences(flat) if len(x.strip("-—…. ")) > 1]
-    if len(sentences) > 1 and _echo_opener(sentences[0], user_input):
-        sentences = sentences[1:]
-    kept = [x for x in sentences if _chat_ok(x, user_input)]
-    return " ".join((kept or sentences)[:limit]) or original
-
-
-class SentenceStreamer:
-    """Turns the streamed reply into whole sentences for the voice, as soon as each one is complete.
-    Code blocks are never spoken (they go to the clipboard), and filler sentences are dropped."""
-    _END = re.compile(r"[.!?](?=\s)|\n")
-    _ABBREV = re.compile(r"\b(?:e\.g|i\.e|etc|vs|approx|ca|dr|mr|mrs|ms|z\.b|no)\.$", re.I)
-
-    def __init__(self, emit, previous=(), keep_offers=lambda: False, chat_about=None):
-        self.emit = emit
-        # small talk (chat_about = Lala's message): spoken like humanize() writes it, so three sentences at most
-        self.chat_about = chat_about
-        self.keep_offers = keep_offers   # -> True while a yes/no confirmation is pending
-        self.buf = ""
-        self.in_code = False
-        self.saw_code = False
-        self.count = 0
-        # Aria's last replies: while the new reply is word-for-word the start of one of them, its
-        # sentences are held back, so a repeated answer is never spoken (handle_turn rewrites it)
-        self.previous = [_norm_reply(p) for p in previous if p]
-        self.held = []
-        self.robotic_start = False   # opened with a stock line: hold everything, handle_turn rewrites the reply
-
-    def feed(self, text: str):
-        self.buf += text
-        while True:
-            if self.in_code:
-                end = self.buf.find("```")
-                if end < 0:
-                    self.buf = self.buf[-2:]          # keep a possible half "```"
-                    return
-                self.buf = self.buf[end + 3:]
-                self.in_code = False
-                continue
-            fence = self.buf.find("```")
-            m = self._END.search(self.buf)
-            while m and self._ABBREV.search(self.buf[:m.end()]):     # "e.g." is not a sentence end
-                m = self._END.search(self.buf, m.end())
-            if fence >= 0 and (not m or fence < m.start()):
-                self._say(self.buf[:fence])
-                self.buf = self.buf[fence + 3:]
-                self.in_code = self.saw_code = True
-                continue
-            if not m:
-                return
-            self._say(self.buf[:m.end()])
-            self.buf = self.buf[m.end():]
-
-    def flush(self):
-        if not self.in_code:
-            self._say(self.buf)
-        self.buf = ""
-
-    def _say(self, sentence: str):
-        sentence = _plain(sentence).strip()
-        if ROBOTIC_RE.search(sentence) and self.count == 0 and not self.held:
-            self.robotic_start = True
-        if self.robotic_start or len(sentence.strip("-*•#>:. ")) < 2 or FILLER_RE.search(sentence) \
-                or ROBOTIC_RE.search(sentence):
-            return
-        if self.chat_about is not None:
-            sentence = re.sub(r"\*laughs\*", "haha", sentence, flags=re.I)
-            sentence = re.sub(r"\s*…\s*", " ", ASIDE_RE.sub(" ", sentence.replace("*", ""))).strip()
-            if self.count >= CHAT_SENTENCES or len(sentence.strip("-—. )(")) < 2 \
-                    or not _chat_ok(sentence, self.chat_about) \
-                    or (self.count == 0 and not self.held and _echo_opener(sentence, self.chat_about)):
-                return
-        if self.count and OFFER_RE.search(sentence) and not self.keep_offers():
-            self._dropped_offer = True
-            return
-        if self.count and PROMISE_RE.search(sentence):
-            self._dropped_offer = True
-            return
-        if getattr(self, "_dropped_offer", False) and DANGLING_RE.search(sentence):
-            return
-        if self.previous is not None:
-            so_far = _norm_reply(" ".join(self.held + [sentence]))
-            if any(p.startswith(so_far) for p in self.previous):
-                self.held.append(sentence)
-                return
-            held, self.held, self.previous = self.held, [], None     # it's a new answer: say what was held
-            for h in held:
-                self.count += 1
-                self.emit(h)
-        self.count += 1
-        self.emit(sentence)
-
-
-# the model sometimes copies the "Aria:" label from the chat format; it must never be spoken
-SPEAKER_RE = re.compile(r"^\s*(?:\*\*)?aria(?:\*\*)?\s*:\s*(?:\*\*)?", re.I | re.M)
-EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+")
-
-
-def _plain(text: str) -> str:
-    """Straight apostrophes (so the filters match "I’m"), no emojis (they're spoken), no "Aria:" label."""
-    return SPEAKER_RE.sub("", EMOJI_RE.sub("", (text or "").replace("\u2019", "'").replace("\u2018", "'")))
-
-
-def _first_sentence(text: str) -> str:
-    return re.split(r"(?<=[.!?])\s+", _plain(text).strip(), maxsplit=1)[0]
-
-
-def _norm_reply(text: str) -> str:
-    return " ".join(re.sub(r"[^a-z0-9 ]", " ", (text or "").lower()).split())
-
-
-def _sentences(text: str):
-    """Sentences with the space after each one, so line breaks survive (Test prep's lists)."""
-    parts = re.split(r"(?<=[.!?])(\s+)", text)
-    return [(parts[i], parts[i + 1] if i + 1 < len(parts) else "") for i in range(0, len(parts), 2)]
-
-
-def _join(pairs) -> str:
-    return "".join(s + (sep if "\n" in sep else " ") for s, sep in pairs).strip()
-
-
-def drop_offers(text: str) -> str:
-    """Remove "want me to…?" offers, unless that's all the reply is."""
-    kept, dropped = [], False
-    for x, sep in _sentences(text.strip()):
-        if OFFER_RE.search(x) or PROMISE_RE.search(x) or (dropped and DANGLING_RE.search(x)):
-            dropped = True
-            continue
-        kept.append((x, sep))
-    return _join(kept) if kept else text.strip()
-
-
-def tidy_reply(text: str, keep_offers: bool = False) -> str:
-    """Strip trailing filler and leftover markdown so bubbles and speech read naturally."""
-    text = _plain(text).strip()
-    if not keep_offers:
-        text = drop_offers(text)
-    for _ in range(2):
-        sentences = _sentences(text)
-        if len(sentences) > 1 and FILLER_RE.search(sentences[-1][0]):
-            text = _join(sentences[:-1])
-    text = _join((x, sep) for x, sep in _sentences(text) if not ROBOTIC_RE.search(x))
-    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text)          # **bold**
-    text = re.sub(r"(?<!`)`([^`\n]+)`(?!`)", r"\1", text)   # `inline code`
-    text = re.sub(r"^\s*[-*•]\s+", "", text, flags=re.M)    # bullet markers
-    return text
 
 
 # a short message that says "go to sleep" in any normal way ("just go to sleep", "I said shut up", "good night")
@@ -538,21 +305,38 @@ class NullUI:
     def message(self, role, text): pass       # role: "user" | "aria"
     def mic_level(self, volume): pass         # called from STT while recording
     def feed_audio(self, chunk): pass         # called by VoiceEngine for every playback chunk
-    def claude(self, action, feeling=""): pass  # Claude's figure in a duet: enter | talk | listen | leave
     def set_piano(self, on): pass             # piano music plays: her avatar plays along (Engines/Piano.py)
+    def set_avatar_size(self, size): pass     # settings: scale her box (ui/overlay.py does the work)
     def stop_talking(self): pass
     def speech(self, segments): pass          # her mouth's timeline for the piece of speech that starts playing
     def show_card(self, card): pass           # list / agenda / yes-no card next to the orb
     def clear_card(self, kind=None): pass
     def set_mic_open(self, is_open): pass     # she is transcribing what is said (the avatar leans in only then)
     def avatar_act(self, name): pass          # companion: a gesture for her avatar
+    def avatar_visit(self, window_id): pass   # companion: her avatar goes and sits on that window
     def glance(self, x, y, seconds): pass     # companion: her avatar looks at a screen point for a while
+    def set_face(self, cx, cy): pass          # camera: where your face is in its picture (her eyes find you)
     def set_test(self, card): pass            # the next test, for the card her avatar holds up now and then
     def set_rain(self, on): pass              # rain is coming: her avatar brings out an umbrella now and then
     def set_beat(self, bpm, next_in, conf): pass   # the music's beat: her avatar bobs to it (bpm 0 = stop)
+    def set_body_mood(self, name, strength, seconds, base=False): pass   # what she is saying: a body mood for her avatar
+    def speech_gesture(self, name): pass                                 # sentence-level gesture synced to speech audio
+    def set_scene_props(self, props): pass
+    def set_desktop_controller(self, ctrl): pass
+    def set_room_link(self, status, push): pass   # the overlay hands her over to MyNotion's room (ui/room_handover.py)
+    def set_avatar_share(self, fn): pass      # her avatar's body calls also go to fn(method, args) (MyNotion's room)
 
 
-class Aria(DuetCoordinatorMixin):
+class _SteeredResult(str):
+    """Tool output string carrying the steered tool name/args so chat_with_tools records what actually ran."""
+    def __new__(cls, text: str, tool_name: str, tool_args: dict):
+        obj = super().__new__(cls, text)
+        obj.tool_name = tool_name
+        obj.tool_args = tool_args
+        return obj
+
+
+class Aria:
     _tidy_reply = staticmethod(tidy_reply)
 
     def __init__(self, option=0, ui=None):
@@ -583,7 +367,7 @@ class Aria(DuetCoordinatorMixin):
         self._unknown_in_progress = False
         self._shutting_down = False
         self._session_convo = []  # messages since last wake, for fact extraction
-        self._recent = deque(maxlen=6)  # last turns incl. tool calls, replayed as LLM history
+        self._recent = deque(maxlen=12)  # last turns incl. recent tool calls, replayed as LLM history
         self._pending_state = None      # mood check result from the previous turn (runs in background)
         self.awake = False              # in a conversation
         self.last_talked = 0.0          # last time Lala said something
@@ -596,6 +380,8 @@ class Aria(DuetCoordinatorMixin):
         )
         self.posture = Posture()
         self.vision.on_face_sample = self.posture.add
+        self.vision.on_face_at = self._on_face_at
+        self.vision.allowed = self._camera_allowed     # the Camera setting, and only once school is over
         self.vision.start()
 
         self.state_engine = UserStateEngine(vision=self.vision, llm_model=LLM_MODEL)
@@ -603,6 +389,7 @@ class Aria(DuetCoordinatorMixin):
         # The overlay has its own right-click menu, so the tray icon is only for terminal mode
         self.tray = None
         if ui is None:
+            from vision.tray import AriaTray
             self.tray = AriaTray(on_show=lambda: print("[Tray] Show clicked"), on_quit=self.shutdown)
             self.tray.start()
 
@@ -624,16 +411,17 @@ class Aria(DuetCoordinatorMixin):
                                memory=self.memory)
         self.screen = ScreenEngine(clipboard=ui if hasattr(ui, "get_text") else None)
         self.confirm = Confirmer()
-        self.confirm.on_change = lambda q: (self.ui.show_card({"type": "confirm", "text": q}) if q
-                                            else self.ui.clear_card("confirm"))
+        self.confirm.on_change = self._on_confirm_change
         self.laptop = LaptopEngine(self.confirm)
         self.files = FilesEngine(self.confirm)
+        self.dev = DevTools(self.confirm)
         self.notion = self._try("MyNotion", lambda: NotionEngine(os.environ.get("DB_PATH"), self.confirm))
         self.stt.vocabulary = self._stt_vocabulary
         self._last_reply = ""
         if self.notion:
             self.notion.last_reply = lambda: self._last_reply  # for "save that as a note"
             self.notion.on_card = self.ui.show_card
+            self.notion.on_room = self._open_mynotion_room
         self.posture_nudges = PostureNudges(self)       # "sit up a bit?" now and then (Engines/Desk.py)
         self.memory_note = MemoryNote(self.memory, self.notion, self.confirm, on_card=self.ui.show_card)
         self.memory_note.llm = self.llm
@@ -641,16 +429,7 @@ class Aria(DuetCoordinatorMixin):
         self.undo = Undo(self.notion, self.reminders)
         self.quiz = Quiz(self.notion, self.files, model=LLM_MODEL)
         self.writer = NoteWriter(self.notion, model=LLM_MODEL) if self.notion else None   # write / organise notes
-        # heavy text work goes to Claude when it can be reached (Engines/BigModel.py); None = everything local
-        self.big = self._try("Big model", lambda: BigModel(enabled=self.preferences.values["claude"]))
         self.preferences.apply(self)
-        if self.big and not self.big.command:
-            self.big = None
-        if self.big:
-            self.quiz.big = self.big
-            if self.writer:
-                self.writer.local = self.writer.ask
-                self.writer.ask = self.big.or_local(self.writer.local)
         # Gmail through MyNotion's Inbox (same database); None without MyNotion
         self.mail = self._try("Mail", lambda: MailEngine(os.environ.get("DB_PATH"), self.confirm, notion=self.notion,
                                                          llm=self.llm)) if self.notion else None
@@ -662,6 +441,7 @@ class Aria(DuetCoordinatorMixin):
                           if self.untis and self.notion and self.quiz else None)   # "quiz me for my DBI test"
         # after school her avatar keeps you company while Aria sleeps, and reacts to your apps (never speaks)
         self.companion = self._try("Companion", lambda: Companion(self, self.ui, Probes.real(self)))
+        self.desktop = self._try("DesktopInteraction", lambda: DesktopController(ui=self.ui, confirm=self.confirm))
         self.dictation = Dictation(self._save_dictation, confirm=self.confirm, model=LLM_MODEL,
                                    on_card=self.ui.show_card)
         self.activity = Activity(menu=self.laptop.menu)
@@ -694,6 +474,9 @@ class Aria(DuetCoordinatorMixin):
             untis=self.untis,
             writer=self.writer,
             on_action=self.ui.avatar_act,
+            desktop=self.desktop,
+            on_room=self._do_mynotion_room,
+            dev=self.dev,
         )
         print(f"[Tools] {len(self.tools.schemas)} tools available")
         # texting from the phone (./aria.sh --telegram once); nothing runs without it
@@ -711,8 +494,12 @@ class Aria(DuetCoordinatorMixin):
         threading.Thread(target=Health(self).log_startup, daemon=True).start()
         self.activity.start()
         self.focus.start_watching()
-        BatteryWatch(self._announce).start()
-        threading.Thread(target=self._chat_loop, daemon=True).start()     # she and Claude chat now and then
+        BatteryWatch(
+            self._announce,
+            recently_warned=lambda: bool(
+                self.companion and self.companion.proactive.recent_rule("battery_unplugged", self.companion.clock())
+            ),
+        ).start()
         if self.companion:
             self.companion.start()
             # bob to music: only while her avatar shows, she isn't speaking and no lesson is on (Engines/Beat.py)
@@ -770,6 +557,66 @@ class Aria(DuetCoordinatorMixin):
 
     # ── Vision callbacks ──────────────────────────────────────────────────────
 
+    def _camera_allowed(self) -> bool:
+        """The camera may be on: the Camera setting (or ARIA_CAMERA=1) and school is over for today (WebUntis; no
+        timetable: weekdays until 16:00 count as school). In class it stays off, so she never wakes or greets there."""
+        if not getattr(self, "camera_wanted", False):
+            return False
+        companion = getattr(self, "companion", None)
+        try:
+            span = companion.probes.school_span() if companion else UNKNOWN
+        except Exception:
+            span = UNKNOWN
+        now = companion.now() if companion else datetime.datetime.now()
+        return school_over(now, span)
+
+    def _on_face_at(self, cx, cy, w):
+        """The camera loop sees your face (about 5 times a second): her eyes find you, and how close you sit."""
+        now = time.time()
+        self._face_at = (cx, cy, w, now)
+        self.ui.set_face(cx, cy)
+        ref = ((getattr(self.posture, "state", None) or {}).get("ref") or {}).get("w")
+        act = CameraSense.reaction("face", showing=self._showing(), speaking=self._speaking_now(), w=w, ref_w=ref,
+                                   last_lean=getattr(self, "_leaned_at", None), now=now)
+        if act:
+            self._leaned_at = now
+            self.ui.avatar_act(act)
+
+    def _showing(self) -> bool:
+        """Her avatar is on screen: awake, or keeping you company."""
+        companion = getattr(self, "companion", None)
+        return bool(getattr(self, "awake", False) or (companion and getattr(companion, "on", False)))
+
+    def _speaking_now(self) -> bool:
+        return getattr(self, "_ui_state", None) == "speaking"
+
+    def _arrived(self):
+        """A face again after the camera saw you leave: remember how long you were away, and she waves."""
+        gone = getattr(self, "_gone_since", None)
+        if gone is None:
+            return
+        away = time.time() - gone + GONE_AFTER_SECONDS
+        self._back = (away, time.time())
+        act = CameraSense.reaction("back", showing=self._showing(), speaking=self._speaking_now(), away_s=away)
+        if act:
+            self.ui.avatar_act(act)
+
+    def _camera_note(self) -> str:
+        """The camera's background note for this reply (CameraSense.camera_note), "" when there's nothing to say."""
+        v = getattr(self, "vision", None)
+        running = bool(v and getattr(v, "_running", False) and getattr(v, "_camera_index", None) is not None)
+        if not running:
+            return ""
+        seen = getattr(v, "_last_face_at", 0.0) or 0.0
+        back = getattr(self, "_back", None)
+        try:
+            posture = self.posture.problem() if getattr(self, "posture", None) else None
+        except Exception:
+            posture = None
+        return CameraSense.camera_note(running=True, face_age=(time.time() - seen) if seen else None,
+                                       back_after=back[0] if back else None,
+                                       back_age=(time.time() - back[1]) if back else None, posture=posture)
+
     def _presence_may_wake(self) -> bool:
         """Seeing someone wakes Aria on first arrival, or when they come back after being
         away a while — never right after she was sent to sleep while they're still sitting there."""
@@ -786,6 +633,7 @@ class Aria(DuetCoordinatorMixin):
 
     def _on_known_user(self, name: str):
         print(f"[Vision] Known user: {name}")
+        self._arrived()
         self._focus_back()
         self._vision_user = name
         self.is_user_known = True
@@ -794,8 +642,11 @@ class Aria(DuetCoordinatorMixin):
         self._gone_since = None
 
     def _on_unknown_user(self):
+        self._arrived()
         self._focus_back()      # recognition is shaky in bad light; any face at the desk counts as back
-        if self._unknown_in_progress or not self._presence_may_wake():
+        may_wake = self._presence_may_wake()
+        self._gone_since = None
+        if self._unknown_in_progress or not may_wake:
             return
         if time.time() - getattr(self, "_asked_name_at", 0) < ASK_NAME_EVERY_S:
             return              # asked recently (and they didn't answer, or it's someone just passing by)
@@ -886,6 +737,10 @@ class Aria(DuetCoordinatorMixin):
         name = (name or "").strip() or self._known_user_name()
         if not name:
             return "Tell me your name with it, like: learn my face, I'm Sam."
+        may_look = getattr(self.vision, "_may_look", None)
+        if callable(may_look) and not may_look():
+            return ("The camera is off right now. Turn on 'Camera after school' in Settings "
+                    "(it only opens once school is over).")
         if getattr(self.vision, "_camera_index", None) is None and not getattr(self.vision, "_running", False):
             return "I don't have a camera to learn your face with."
 
@@ -916,6 +771,9 @@ class Aria(DuetCoordinatorMixin):
     def _on_user_gone(self):
         print("[Vision] User left")
         self._gone_since = time.time()
+        act = CameraSense.reaction("left", showing=self._showing(), speaking=self._speaking_now())
+        if act:
+            self.ui.avatar_act(act)
         if getattr(self, "focus", None):
             self.focus.user_left(time.time() - GONE_AFTER_SECONDS)
         self._wake_event.clear()
@@ -958,11 +816,15 @@ class Aria(DuetCoordinatorMixin):
         self._wake_event.set()
 
     def remember_said(self, text: str):
-        """Something Aria said by herself (an announcement, a weekend opener) goes into history, so a reply to it
-        has context."""
+        """Something Aria said by herself (an announcement, a weekend opener, a follow-up bubble) goes into history,
+        so a reply to it has context. A follow-up bubble folds into the last turn instead of evicting an older turn."""
         self.memory.save_message("assistant", text)
         self._session_convo.append({"role": "assistant", "content": text})
-        self._recent.append([{"role": "assistant", "content": text}])
+        msg = {"role": "assistant", "content": text}
+        if self._recent and self._recent[-1] and self._recent[-1][-1].get("role") == "assistant" and len(self._recent[-1]) < 6:
+            self._recent[-1].append(msg)
+        else:
+            self._recent.append([msg])
 
     def write_opener(self, prompt: str):
         """One line for a weekend opener (Engines/Openers.py), from the local model: no tools, no history. None when
@@ -1043,13 +905,7 @@ class Aria(DuetCoordinatorMixin):
 
     def request_sleep(self):
         if getattr(self, "awake", False):
-            self._sleep_request.set()           # her conversation loop ends it
-            return
-        companion = getattr(self, "companion", None)
-        if companion and companion.on:          # only her avatar keeping you company: send it to sleep
-            companion.dismissed()
-            self.ui.set_state("sleeping")
-        # already asleep: nothing to do (a request left lying around would end her next wake at once)
+            self._sleep_request.set()           # end active voice/listening turn back to companion standby
 
     def toggle_mute(self) -> bool:
         self.muted = not self.muted
@@ -1071,11 +927,55 @@ class Aria(DuetCoordinatorMixin):
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
+    def _send_body_mood(self, name, strength, seconds, base=False):
+        """The avatar's body mood hook (ui.overlay's OverlayBridge); a UI without it just ignores the mood."""
+        send = getattr(self.ui, "set_body_mood", None)
+        if send:
+            send(name, strength, seconds, base)
+
+    def _on_confirm_change(self, question):
+        """Show/hide the confirmation card and cue Aria's curious waiting pose while a risky action is pending."""
+        if question:
+            self.ui.show_card({"type": "confirm", "text": question})
+            self._send_body_mood("curious", 0.55, 90.0, False)
+            send_g = getattr(self.ui, "speech_gesture", None)
+            if send_g:
+                send_g("curious")
+        else:
+            self.ui.clear_card("confirm")
+            self._send_body_mood("", 0.0, 0.0, False)
+
+    def _show_body_base(self, mood_label):
+        """The overall mood as a slow base under the words (Engines/VoiceStyle.MOOD_BODY_BASES)."""
+        base = VoiceStyle.mood_base(mood_label)
+        if base:
+            self._send_body_mood(base[0], base[1], 90.0, True)
+        else:
+            self._send_body_mood("", 0.0, 0.0, True)
+
+    def _body_mood_for_text(self, text, seconds=8.0):
+        """A reply shown as text (muted or the MyNotion panel): its main feeling and gesture, once."""
+        if not text:
+            return
+        raw = getattr(self, "_last_raw_reply", "") or ""
+        clean_raw, tag_style, tag_gesture = SpeechTags.first_tag(raw if SpeechTags.strip_tags(raw).strip() == text.strip() else text)
+        clean_text = clean_raw or text
+        style = tag_style or VoiceStyle.main_emotion(clean_text, self.emotions.get_mood_label())
+        body = VoiceStyle.body_mood(style)
+        if body:
+            self._send_body_mood(body[0], body[1], seconds, False)
+        gesture = tag_gesture or VoiceStyle.infer_gesture(clean_text, style)
+        send_g = getattr(self.ui, "speech_gesture", None)
+        if gesture and send_g:
+            send_g(gesture)
+
     def speak(self, text: str):
         if not text:
             return None
-        self.ui.message("aria", text)
+        clean = SpeechTags.strip_tags(text).strip() or text
+        self.ui.message("aria", clean)
         if not self.voice or self.muted:
+            self._body_mood_for_text(text)          # no voice: the words still reach her body
             return None
         if self.arduino:
             self.arduino.send_command()
@@ -1108,6 +1008,7 @@ class Aria(DuetCoordinatorMixin):
             self._restore_orb(before)
             pending = self.confirm.pending
         reply = tidy_reply(reply, keep_offers=bool(pending)) or reply
+        self._body_mood_for_text(reply)             # the panel shows text: one mood for the whole reply
         return reply, [name for name, _ in used], pending[0] if pending else None
 
     def _panel_cards(self):
@@ -1118,7 +1019,7 @@ class Aria(DuetCoordinatorMixin):
     def _restore_orb(self, before):
         """After a panel turn: the orb goes back to what it showed before."""
         if before is None:
-            self.ui.set_state("listening" if getattr(self, "awake", False) else "sleeping")
+            self.ui.set_state("listening" if getattr(self, "awake", False) else "companion")
         elif self._ui_state == "thinking":
             self.ui.set_state(before)       # what the orb showed before (she may still be speaking a voice reply)
         # else: it changed meanwhile (the voice reply ended, she fell asleep): that's the current truth
@@ -1234,7 +1135,7 @@ class Aria(DuetCoordinatorMixin):
                 raise
             finally:
                 if before is None:
-                    self.ui.set_state("listening" if getattr(self, "awake", False) else "sleeping")
+                    self.ui.set_state("listening" if getattr(self, "awake", False) else "companion")
                 elif self._ui_state == "thinking":
                     self.ui.set_state(before)
 
@@ -1274,17 +1175,249 @@ class Aria(DuetCoordinatorMixin):
             show(state)
         self.ui.set_state = set_state
 
+    def _on_prop_clicked(self, prop_id: str, title: str = ""):
+        """Handle a click on an interactive 3D study book: summarize it briefly and queue open_note for MyNotion."""
+        ev = {"type": "open_note", "id": str(prop_id), "title": str(title or "")}
+        note = None
+        if str(prop_id).startswith("note-") and str(prop_id)[5:].isdigit():
+            nid = int(str(prop_id)[5:])
+            ev["note_id"] = nid
+            try:
+                note = self.notion._note_by_id(nid) if getattr(self, "notion", None) else None
+            except Exception:
+                note = None
+        self._queue_scene_event(ev)
+        label = (note or {}).get("title") or title or prop_id
+        details = []
+        if note:
+            try:
+                from Engines.AppContext import analyze_note
+                st = analyze_note(note)
+                if st:
+                    if st.has_table:
+                        details.append("has a table")
+                    if st.unchecked:
+                        details.append(f"{st.unchecked} open task{'s' if st.unchecked != 1 else ''}")
+                    if st.has_math:
+                        details.append("math notes")
+            except Exception:
+                pass
+        suffix = f" ({', '.join(details)})" if details else ""
+        if hasattr(self.ui, "set_body_mood"):
+            self.ui.set_body_mood("curious", 0.45, 3.5, False)
+        if hasattr(self.ui, "message"):
+            self.ui.message("aria", f"That's '{label}'{suffix}. Ask me if you want to go over it.")
+
+    _SCENE_EVENT_TTL = 45.0
+    _SCENE_MAX_QUEUE = 8
+    _SCENE_SINGLETON_TYPES = frozenset({"open_book", "fan_aria", "lamp", "radio"})
+    _ROOM_CACHE_TTL = 60.0
+
+    def _open_mynotion_room(self, ev: dict) -> bool:
+        if not self._mynotion_scene_active():
+            return False
+        self._queue_scene_event(ev)
+        return True
+
+    def _do_mynotion_room(self, action: str, keys: str = None) -> str:
+        from Engines.Tool_Engine import parse_piano_notes
+        act = str(action or "").strip().lower()
+        mapping = {
+            "lamp_on": ({"type": "lamp", "on": True}, "Turned on the desk lamp in Aria's room."),
+            "lamp_off": ({"type": "lamp", "on": False}, "Turned off the desk lamp in Aria's room."),
+            "radio_on": ({"type": "radio", "playing": True}, "Switched on the lofi radio in Aria's room."),
+            "radio_off": ({"type": "radio", "playing": False}, "Stopped the lofi radio in Aria's room."),
+            "pet_cat": ({"type": "pet_cat"}, "Petted the sleeping cat on Aria's shelf."),
+            "fan": ({"type": "fan_aria", "open": True}, "Fanned out Aria's notes on the desk."),
+            "stack": ({"type": "fan_aria", "open": False}, "Stacked Aria's notes neatly back together."),
+        }
+        if act == "piano":
+            notes = parse_piano_notes(keys)
+            ev = {"type": "piano", "keys": notes}
+            msg = "Played a little melody on Aria's piano."
+        elif act in mapping:
+            ev, msg = mapping[act]
+        else:
+            return f"Unknown room action '{action}'. Use lamp_on, lamp_off, radio_on, radio_off, piano, pet_cat, fan, or stack."
+        self._queue_scene_event(ev)
+        if not self._mynotion_scene_active() and getattr(self, "notion", None):
+            if hasattr(self.notion, "launch_mynotion"):
+                self.notion.launch_mynotion("home")
+        return msg
+
+    def _push(self, obj: dict) -> bool:
+        """Send obj to MyNotion's room (every subscribed window); True if one took it."""
+        server = getattr(self, "_app_server", None)
+        try:
+            return bool(server and server.broadcast(obj))
+        except Exception as e:
+            print(f"[App] couldn't push to MyNotion: {type(e).__name__}: {e}")
+            return False
+
+    def _on_subscribe(self) -> dict:
+        """A MyNotion window subscribed: its room snapshot (pins and weather)."""
+        snap = self._room_snapshot()
+        self._room_pushed = snap
+        return snap
+
+    def _room_replay(self) -> list:
+        """Her body's kept state, for a window that has just subscribed (so the room draws her as she is)."""
+        link = getattr(getattr(self, "ui", None), "avatar_link", None)
+        return [{"type": "avatar", "call": m, "args": list(a)} for m, a in (link.shared_state() if link else [])]
+
+    def _on_room_report(self, report: dict):
+        """MyNotion says how its room looks (lamp, fanned notes…); whether it's shown is kept per window by the
+        bridge (server.visible())."""
+        if isinstance(report.get("state"), dict):
+            self._room_client_state = dict(report["state"])
+
+    def _queue_scene_event(self, ev: dict):
+        server = getattr(self, "_app_server", None)
+        if server is not None and server.subscribers():
+            rest = {k: v for k, v in ev.items() if k != "type"}
+            if self._push({"type": "room_action", "action": ev.get("type"), **rest}):
+                return
+        queue = getattr(self, "_pending_scene_events", None)
+        if queue is None:
+            queue = []
+            self._pending_scene_events = queue
+        now = time.monotonic()
+        queue[:] = [item for item in queue if (now - item.get("_at", now)) <= self._SCENE_EVENT_TTL]
+        ev_type = ev.get("type")
+        if ev_type in self._SCENE_SINGLETON_TYPES:
+            queue[:] = [item for item in queue if item.get("type") != ev_type]
+        queue.append({**ev, "_at": now})
+        if len(queue) > self._SCENE_MAX_QUEUE:
+            del queue[:-self._SCENE_MAX_QUEUE]
+
+    def _drain_scene_events(self) -> list:
+        queue = getattr(self, "_pending_scene_events", None)
+        if not queue:
+            return []
+        now = time.monotonic()
+        events = [
+            {k: v for k, v in item.items() if k != "_at"}
+            for item in queue
+            if (now - item.get("_at", now)) <= self._SCENE_EVENT_TTL
+        ]
+        queue.clear()
+        return events
+
+    def _mynotion_scene_active(self, max_age: float = 10.0) -> bool:
+        server = getattr(self, "_app_server", None)
+        if server is not None and server.subscribers():
+            return bool(server.visible())
+        last = getattr(self, "_last_scene_at", None)
+        return last is not None and (time.monotonic() - last) <= max_age
+
+    def _room_snapshot(self) -> dict:
+        now = time.monotonic()
+        cache = getattr(self, "_room_cache", None)
+        if cache and (now - cache[0]) < self._ROOM_CACHE_TTL:
+            return cache[1]
+        rain = False
+        weather = "clear"
+        w = getattr(self, "weather", None)
+        if w is not None:
+            try:
+                if w.rain_soon():
+                    rain = True
+                    weather = "rain"
+            except Exception:
+                pass
+        tests = []
+        tp = getattr(self, "test_prep", None)
+        if tp is not None and hasattr(tp, "cards"):
+            try:
+                for c in (tp.cards() or [])[:2]:
+                    subj = str(c.get("subject") or "")
+                    when = str(c.get("when") or "")
+                    label = f"{subj} · {when}" if subj and when else str(c.get("headline") or subj)
+                    nb = c.get("notebook") if isinstance(c.get("notebook"), dict) else None
+                    tests.append({
+                        "id": str(c.get("id") or ""),
+                        "subject": subj,
+                        "label": label,
+                        "notebook_id": nb.get("id") if nb else None,
+                    })
+            except Exception:
+                pass
+        reminders = []
+        rem = getattr(self, "reminders", None)
+        if rem is not None and hasattr(rem, "pending"):
+            try:
+                today = datetime.date.today()
+                for r in (rem.pending(("reminder",)) or [])[:2]:
+                    due = r.get("due")
+                    when = ""
+                    if isinstance(due, (int, float)):
+                        dt_due = datetime.datetime.fromtimestamp(due)
+                        when = dt_due.strftime("%H:%M") if dt_due.date() == today else dt_due.strftime("%a %H:%M")
+                    reminders.append({
+                        "title": str(r.get("text") or "")[:40],
+                        "when": when,
+                    })
+            except Exception:
+                pass
+        snap = {"weather": weather, "rain": rain, "tests": tests, "reminders": reminders}
+        self._room_cache = (now, snap)
+        if getattr(self, "_room_pushed", None) is not None and snap != self._room_pushed:
+            self._room_pushed = snap
+            self._push({"type": "room_info", "room": snap})
+        return snap
+
+    def _handle_scene_payload(self, payload: dict) -> dict:
+        self._last_scene_at = time.monotonic()
+        if isinstance(payload.get("state"), dict):
+            self._room_client_state = dict(payload["state"])
+        return {"events": self._drain_scene_events(), "room": self._room_snapshot()}
+
     def _start_app_bridge(self):
         """MyNotion's Aria panel reaches her through this socket. A failure here never stops Aria from starting."""
         self._app_server = None
+        self._pending_scene_events = []
+        self._room_cache = None
+        self._last_scene_at = None
+        self._room_client_state = {}
+        self._room_pushed = None
+        def watch_room_info():                            # the room's pins and weather follow what changed
+            while getattr(self, "_app_server", None) is not None:
+                time.sleep(self._ROOM_CACHE_TTL)
+                server = getattr(self, "_app_server", None)
+                if server is not None and server.subscribers():
+                    self._room_snapshot()
+        threading.Thread(target=watch_room_info, daemon=True, name="room-info").start()
+        if hasattr(self.ui, "set_room_link"):             # the overlay walks her into MyNotion's room and back
+
+            def room_status():
+                server = getattr(self, "_app_server", None)
+                return (bool(server is not None and server.visible()),
+                        bool(server is not None and server.subscribers()))
+            self.ui.set_room_link(room_status, self._push)
+        if hasattr(self.ui, "set_avatar_share"):          # her body's calls go to MyNotion's room too
+            self.ui.set_avatar_share(lambda method, args: self._push({"type": "avatar", "call": method, "args": args}))
         try:
             self._track_ui_state()
         except Exception as e:
             print(f"[App] can't follow the orb's state: {type(e).__name__}: {e}")
+        if hasattr(self.ui, "propClicked"):
+            try:
+                self.ui.propClicked.connect(self._on_prop_clicked)
+            except Exception:
+                pass
+        if getattr(self, "desktop", None) and hasattr(self.ui, "set_desktop_controller"):
+            try:
+                self.ui.set_desktop_controller(self.desktop)
+            except Exception:
+                pass
+        def handle_scene(payload):
+            return self._handle_scene_payload(payload)
         try:
             from ui import app_bridge
             self._app_server = app_bridge.start(
                 self._app_answer, edit=self.edit_app, study=self._app_study, tests=self._app_tests,
+                scene=handle_scene, subscribe=self._on_subscribe, room=self._on_room_report,
+                replay=self._room_replay,
                 quiz_active=lambda: bool(getattr(self, "quiz", None) and self.quiz.active))
             print("[App] MyNotion can reach me")
         except Exception as e:
@@ -1314,12 +1447,11 @@ class Aria(DuetCoordinatorMixin):
         return self._turn_rlock
 
     def handle_turn(self, user_input: str, check_state: bool = True, on_text=None, extra: str = "",
-                    use_tools: bool = True):
+                    use_tools: bool = True, on_tool_start=None, on_reset=None):
         with self._turn_lock():
             self._turns_done = self._turn_count() + 1     # a follow-up written before this turn is dropped
-            big = getattr(self, "big", None)
-            before = big.calls if big else 0
-            reply, used = self._handle_turn(user_input, check_state, on_text, extra, use_tools)
+            reply, used = self._handle_turn(user_input, check_state, on_text, extra, use_tools,
+                                            on_tool_start=on_tool_start, on_reset=on_reset)
             piano = getattr(self, "piano", None)
             if piano:                            # piano music on Spotify: she plays along (decided in code)
                 try:
@@ -1327,11 +1459,10 @@ class Aria(DuetCoordinatorMixin):
                 except Exception as e:           # her keyboard never costs Lala the answer
                     print(f"[Piano] {type(e).__name__}: {e}")
                     Diagnostics.problem("piano", f"{type(e).__name__}: {e}")
-            # said after saving the turn, so the mark is shown but never becomes part of the conversation
-            return (big.marked(reply, before) if big else reply), used
+            return reply, used
 
     def _handle_turn(self, user_input: str, check_state: bool = True, on_text=None, extra: str = "",
-                     use_tools: bool = True):
+                     use_tools: bool = True, on_tool_start=None, on_reset=None):
         """One full turn: mood → state check → LLM with tools → save. Returns (reply, tools_used)."""
         self.ui.set_state("thinking")
 
@@ -1342,6 +1473,10 @@ class Aria(DuetCoordinatorMixin):
         else:
             confirmed = self.confirm.resolve(user_input)
         if confirmed is not None:
+            from Engines.AvatarEvents import action_for
+            action = action_for("confirmation", confirmed)
+            if action and not getattr(getattr(self, "tools", None), "_phone", False):
+                self.ui.avatar_act(action)
             self._save_turn(user_input, confirmed)
             self._recent.append([{"role": "user", "content": user_input},
                                  {"role": "assistant", "content": confirmed}])
@@ -1391,28 +1526,10 @@ class Aria(DuetCoordinatorMixin):
             self._save_turn(user_input, cancelled)
             self._recent.append([{"role": "user", "content": user_input}, {"role": "assistant", "content": cancelled}])
             return cancelled, [("cancel", cancelled)]
-        big = getattr(self, "big", None)
-        question = big_wanted(user_input) if big else None
-        if question or (big and not use_tools):
-            # "ask the big model …", and answer-only requests from MyNotion (Explain, the study buttons): Claude
-            # answers. Decided here in code; when it can't be reached the local model answers as before.
-            note = extra if not use_tools or NOTE_WORDS_RE.search(question or "") else ""
-            said = big.ask((question or user_input) + note, "question" if question else "explain",
-                           system=BIG_CHAT_SYSTEM)
-            if said:
-                if on_text:
-                    on_text(said)
-                self._last_reply = said
-                self._save_turn(user_input, said)
-                self._recent.append([{"role": "user", "content": user_input}, {"role": "assistant", "content": said}])
-                return said, [("big_model", said)]
-            if question:
-                said = "I couldn't reach the big model just now. Ask me again in a bit, or ask me directly."
-                self._save_turn(user_input, said)
-                return said, [("big_model", said)]
         self.emotions.process(user_input)
         mood = self.emotions.get_mood_label()
         self.memory.log_mood(mood)
+        self._show_body_base(mood)
         if self.voice:
             self.voice.set_mood(mood)
 
@@ -1438,8 +1555,21 @@ class Aria(DuetCoordinatorMixin):
         open_title = self._open_note_title() if NOTE_TALK_RE.search(user_input) else None
         if open_title:
             prompt += f"\n[Open in MyNotion: '{open_title}' — \"this note\" means it]"
+        app_ctx = self._app_context_note() if (not extra and APP_CONTEXT_RE.search(user_input)) else ""
+        if app_ctx:
+            prompt += f"\n[{app_ctx}]"
+        code_ctx = self._active_code_note(user_input) if not extra else ""
+        if code_ctx:
+            prompt += f"\n[Active editor code (from disk, use directly to answer):\n{code_ctx}\n]"
+        desk_ctx = self._desktop_context_note(user_input) if not extra else ""
+        if desk_ctx:
+            prompt += f"\n[Desktop (background, mention only if relevant): {desk_ctx}]"
         if CLIPBOARD_RE.search(user_input):
             prompt += f"\n[{self.screen.read_clipboard()}]"
+        elif SELECTION_RE.search(user_input) and hasattr(self.screen, "read_selection"):
+            sel = self.screen.read_selection()
+            if sel:
+                prompt += f"\n[Highlighted selection:\n{sel}\n]"
         # for this turn only (the note open next to MyNotion's Aria panel): the model sees it, the history doesn't
         prompt += extra
 
@@ -1447,15 +1577,24 @@ class Aria(DuetCoordinatorMixin):
         system_prompt = self.context.build_system_prompt(self._base_prompt(), moment=False)
         # the clock only when the message could need it, or at the start of a conversation: given on every turn of
         # a chat she recited it ("Also — it's 4:03. You're still here.")
-        # (right after a tool call a short message is often its follow-up, "the second one": that keeps its tools)
-        chat = use_tools and not extra and self._small_talk(user_input) and not self._recent_tool_names()
+        # (right after a tool call a short message is often its follow-up, "the second one": that keeps its tools,
+        # while casual banter/gibberish like "yh true" or "please sdsadasd" stays tool-free)
+        follow_up = bool(self._recent_tool_names() and FOLLOW_UP_RE.search(user_input or ""))
+        chat = use_tools and not extra and self._small_talk(user_input) and not follow_up
         moment = "" if chat and self._recent and not TIME_RE.search(user_input) else self.context.moment()
         if moment:
             # background, not a topic: the bigger model answered commands with "I'm glowing on your desk…" otherwise
             prompt += f"\n[Right now (background, only mention it if it matters): {moment}]"
+        rel_mem = self.context.relevant_memories_block(user_input) if hasattr(self.context, "relevant_memories_block") else ""
+        if rel_mem:
+            prompt += f"\n[Relevant memory (background, use naturally if helpful): {rel_mem}]"
+        seen = self._camera_note()
+        if seen:
+            # what the camera noticed (after school only), decided in code; empty when you're simply at the desk
+            prompt += f"\n[Camera (background, mention it only if it fits naturally): {seen}]"
         routed = hasattr(self.tools, "schemas_for")
         schemas = self.tools.schemas_for(user_input, self._recent_tool_names()) if routed else self.tools.schemas
-        execute, no_tools = self._steered(user_input), chat and not ASKS_FACT_RE.search(user_input)
+        execute, no_tools = self._steered(user_input, on_tool_start=on_tool_start), chat and not ASKS_FACT_RE.search(user_input)
         if no_tools:
             # just talking: nothing may run. Offered tools, she read a note in answer to an insult and listed all
             # notes for "don't wait". She still gets the tools every message gets, because they are the start of
@@ -1477,25 +1616,31 @@ class Aria(DuetCoordinatorMixin):
             # it *said* it did it but called no tool (small models do this): once more, firmly
             print("[Tools] reply claims an action without a tool call — retrying")
             Diagnostics.problem("claimed_no_tool", f"{user_input} -> {reply[:120]}")
+            if on_reset:
+                on_reset()
             reply, used = self.llm.chat_with_tools(
                 prompt + "\n[You must call the right tool for this now. Don't just say it's done.]",
                 self._history(), system_prompt, self.tools.schemas if routed else schemas, execute)
-        if (routed and not used and not no_tools and CANT_RE.search(reply or "")
+        if (routed and not used and not no_tools and looks_like_missing_tool(user_input, reply or "")
                 and len(schemas) < len(self.tools.schemas)):
-            # the tool it needed wasn't offered for this message: ask again with every tool. Not in plain chat:
-            # there every one of these was a false alarm ("I can't get pregnant", "I can't wander"), and reading
-            # all ~110 tools is the slowest thing she does.
+            # the tool it needed wasn't offered for this message: ask again with every tool. Skips banter /
+            # questions about Aria's feelings or AI nature ("how can I make you hate me", "I can't blame you").
             print("[Tools] reply sounds like a missing tool — retrying with all tools")
             Diagnostics.problem("missing_tool", f"{user_input} -> {reply[:120]}")
+            if on_reset:
+                on_reset()
             reply, used = self.llm.chat_with_tools(prompt, self._history(), system_prompt, self.tools.schemas,
                                                    execute)
         if not reply.strip() and not used:
             # the model occasionally returns nothing at all; one plain retry usually gives an answer
+            if on_reset:
+                on_reset()
             reply = self.llm.chat(prompt, self._history(), system_prompt) or ""
-        robotic = not used and bool(ROBOTIC_RE.search(_first_sentence(reply)))
+        self._last_raw_reply = reply
+        robotic = not used and bool(ROBOTIC_RE.search(_first_sentence(SpeechTags.strip_tags(reply))))
         reply = tidy_reply(self._move_code_to_clipboard(reply, used), keep_offers=bool(self.confirm.pending))
         # any plain answer without a tool is kept short, also one about school or music (words a tool group matches)
-        plain = use_tools and not extra and not LONG_OK_RE.search(user_input) and not open_title
+        plain = use_tools and not extra and not LONG_OK_RE.search(user_input)
         if plain and not used:
             reply = humanize(reply, user_input)
         previous = {_norm_reply(p) for p in self._last_replies()}
@@ -1541,20 +1686,28 @@ class Aria(DuetCoordinatorMixin):
         self._save_turn(user_input, reply)
         return reply, used
 
-    def _steered(self, user_input: str):
+    def _steered(self, user_input: str, on_tool_start=None):
         """The tools' execute, with the wrong picks we know of put right in code: asked for a summary of a note, the
         model calls organize_note, which rearranges the whole note (real-model check, 2026-11-15)."""
         run = self.tools.execute
 
         def execute(name, args):
+            named = _named_note(user_input)
+            if name in ("edit_note", "organize_note") and named and str((args or {}).get("title") or "this").strip().lower() in DEICTIC_TITLES:
+                print(f"[Tools] {name}: title 'this' -> {named!r} (named in the message)")
+                args = {**(args or {}), "title": named}
             if (name == "organize_note" and SUMMARY_ASK_RE.search(user_input or "")
                     and not ORGANISE_ASK_RE.search(user_input or "")):
                 fixed = {"change": "summary", "title": (args or {}).get("title") or "this"}
+                if on_tool_start:
+                    on_tool_start("edit_note", fixed)
                 result = run("edit_note", fixed)
                 if not str(result).startswith("Unknown tool"):
                     print(f"[Tools] organize_note -> edit_note({fixed}): a summary was asked for")
                     Diagnostics.problem("steered", f"organize_note -> edit_note summary: {(user_input or '')[:80]}")
-                    return result
+                    return _SteeredResult(str(result), "edit_note", fixed)
+            if on_tool_start:
+                on_tool_start(name, args)
             return run(name, args)
         return execute
 
@@ -1601,6 +1754,7 @@ class Aria(DuetCoordinatorMixin):
             self.ui.set_state("thinking")           # she's "typing" the second message
             time.sleep(random.uniform(*Double.SPLIT_PAUSE))
             self.ui.message("aria", parts[1])
+            self._body_mood_for_text(response)
             return response, used, None
 
         t0 = time.time()
@@ -1608,11 +1762,23 @@ class Aria(DuetCoordinatorMixin):
         streamer = SentenceStreamer(sentences.put, previous=self._last_replies(),
                                    keep_offers=lambda: bool(self.confirm.pending),
                                    chat_about=user_input if self._small_talk(user_input) else None)
+        acked = [False]
+
+        def on_tool_start(name, args):
+            if acked[0]:
+                return
+            ack = slow_tool_ack(name, args)
+            if ack:
+                acked[0] = True
+                sentences.put(ack)
+
         box = {}
 
         def produce():
             try:
-                box["result"] = self.handle_turn(user_input, on_text=streamer.feed)
+                box["result"] = self.handle_turn(user_input, on_text=streamer.feed,
+                                                 on_tool_start=on_tool_start, on_reset=streamer.reset)
+                streamer.flush()
                 if streamer.count:                    # bubble(s) with the tidied full reply
                     for part in self._reply_parts(user_input, *box["result"]):
                         self.ui.message("aria", part)
@@ -1643,7 +1809,9 @@ class Aria(DuetCoordinatorMixin):
         response, used = box["result"]
         print(f"Aria: {response}")
         if streamer.count == 0:
-            interrupted = self.speak(response)   # confirmations, "open my calendar", errors…
+            raw = getattr(self, "_last_raw_reply", "") or ""
+            spoken = raw if raw and SpeechTags.strip_tags(raw).strip() == response.strip() else response
+            interrupted = self.speak(spoken)   # confirmations, "open my calendar", errors…
         elif streamer.saw_code and not interrupted and "clipboard" in response.lower():
             self.voice.speak("The code is on your clipboard.")
         self._log_timing(t0, first_at, used)
@@ -1711,8 +1879,6 @@ class Aria(DuetCoordinatorMixin):
         self.speak(line)
         return line
 
-    # ── Aria and Claude talk together (Engines/Duet.py) ───────────────────────
-
     def _log_timing(self, t0, first_at, used):
         """Speed log for spoken turns (Engines/Diagnostics.py): only when the question came in by voice."""
         heard, self._heard_timing = getattr(self, "_heard_timing", None), None
@@ -1774,7 +1940,7 @@ class Aria(DuetCoordinatorMixin):
         what = m.group(1).strip()
         if re.search(r"\b(calendar|schedule|agenda)\b", what, re.I) or \
                 re.fullmatch(r"(my\s*)?notion|mynotion|notes", what, re.I) or self.notion.has_note(what) or \
-                DAILY_RE.match(what):
+                self.notion.has_notebook(what) or DAILY_RE.match(what):
             return self.notion.open_mynotion(what)
         return None
 
@@ -1787,12 +1953,22 @@ class Aria(DuetCoordinatorMixin):
             print(f"[UserState] check failed: {e}")
 
     def _history(self) -> list:
-        """This session's turns with their tool calls; plain text history from the DB after a restart."""
+        """This session's turns: full tool traces for the last 4 turns, compact user/assistant text for older turns
+        (up to 12 total), or plain text history from the DB after a restart."""
         if self._recent:
-            return [m for turn in self._recent for m in turn]
+            turns = list(self._recent)
+            cut = max(0, len(turns) - 4)
+            out = []
+            for turn in turns[:cut]:
+                for m in turn:
+                    if m.get("role") == "user" or (m.get("role") == "assistant" and m.get("content") and not m.get("tool_calls")):
+                        out.append({"role": m["role"], "content": m["content"]})
+            for turn in turns[cut:]:
+                out.extend(turn)
+            return out
         # her old replies are kept short here: a long, flowery one in the history is copied in every reply after it
         return [dict(m, content=humanize(m["content"], limit=2)) if m.get("role") == "assistant" else m
-                for m in self.memory.load_history(limit=6)]
+                for m in self.memory.load_history(limit=6, within_hours=3)]   # (an old topic doesn't follow her into the next day)
 
     def _save_turn(self, user_input, reply):
         self.memory.save_message("user", user_input)
@@ -1875,6 +2051,52 @@ class Aria(DuetCoordinatorMixin):
         except Exception:
             return None
 
+    def _app_context_note(self) -> str:
+        """Short factual note about the active app's content (MyNotion structure/table, code file, song, etc.)."""
+        try:
+            from Engines.Activity import active_window
+            from Engines.AppContext import context_note, parse_window_context
+            wm, title = active_window() or (None, "")
+            ctx = parse_window_context(wm, title, notion=getattr(self, "notion", None),
+                                       spotify=getattr(self, "spotify", None))
+            return context_note(ctx)
+        except Exception:
+            return ""
+
+    def _active_code_note(self, user_input: str) -> str:
+        """Attach the open VS Code / IntelliJ / Rider / PyCharm source file + git diff + mouse selection directly
+        to the user prompt on coding questions (0 GPU swap, lets qwen3:30b read crisp code instead of a screenshot)."""
+        try:
+            if not user_input or not (CODE_CONTEXT_RE.search(user_input) or CODE_IDENT_RE.search(user_input)):
+                return ""
+            if re.search(r"\bon (?:my |the )?screen\b", user_input, re.I):
+                return ""
+            from Engines.Activity import active_window
+            from Engines.AppContext import format_active_code, read_active_code_context
+            wm, title = active_window() or (None, "")
+            sel = self.screen.read_selection() if hasattr(getattr(self, "screen", None), "read_selection") else ""
+            ctx = read_active_code_context(wm, title, selection=sel)
+            return format_active_code(ctx) if ctx else ""
+        except Exception:
+            return ""
+
+    def _desktop_context_note(self, user_input: str) -> str:
+        """Cache-safe live desktop note (MPRIS media, battery, app stretch), attached only when asked."""
+        try:
+            from Engines.DesktopSensor import DesktopSensor, CONTEXT_QUERY_RE, turn_note
+            if not user_input or not CONTEXT_QUERY_RE.search(user_input):
+                return ""
+            comp = getattr(self, "companion", None)
+            sensor = getattr(comp, "sensor", None)
+            if sensor is None:
+                sensor = getattr(self, "_desktop_sensor", None)
+                if sensor is None:
+                    sensor = DesktopSensor.from_aria(self)
+                    self._desktop_sensor = sensor
+            return turn_note(sensor.snapshot(), user_input)
+        except Exception:
+            return ""
+
     def _uses_mic(self) -> bool:
         """She transcribes what is said: always in --voice mode, otherwise only after a typed "listen"."""
         return getattr(self, "option", 1) == 2 or bool(getattr(self, "_ears", False))
@@ -1921,8 +2143,6 @@ class Aria(DuetCoordinatorMixin):
         return time.monotonic() - getattr(self.ui, "typed_at", 0.0) < TYPING_KEEPS_S
 
     def _go_to_sleep(self, line=None, by_user=False, talked=False):
-        if by_user and getattr(self, "companion", None):
-            self.companion.dismissed()           # "go to sleep" means it: no companion until you were away a while
         self._ears = False                       # the microphone never stays open past a conversation
         self.ui.set_mic_open(self._uses_mic())
         if self._dictating():
@@ -1932,9 +2152,9 @@ class Aria(DuetCoordinatorMixin):
         if line:
             self.speak(line)
         companion = getattr(self, "companion", None)
-        # after school her avatar stays to keep you company (Engines/Companion.py): straight on, no fade between
-        stays = bool(companion and not by_user and companion.after_conversation(talked=talked))
-        self.ui.set_state("companion" if stays else "sleeping")
+        if companion:
+            companion.after_conversation(talked=talked)
+        self.ui.set_state("companion")
         self._sleep_request.clear()
         self._slept_at = time.time()
         self.awake = False
@@ -1951,6 +2171,8 @@ class Aria(DuetCoordinatorMixin):
             self._stop_app_bridge()
             self.memory.end_session(self.session_id, self.session_msgs)
             self.reminders.stop()
+            if getattr(self, "beat", None):
+                self.beat.stop()
             if getattr(self, "telegram", None):
                 self.telegram.stop()
             self.vision.stop()
@@ -1982,6 +2204,9 @@ class Aria(DuetCoordinatorMixin):
     def _greeting_prompt(self) -> str:
         """Normal short greeting — plus the daily briefing the first time Aria greets Lala each day."""
         prompt = self.context.greeting_prompt(known_user=self._vision_user)
+        seen = self._camera_note()
+        if seen:
+            prompt += f"\n    (Camera: {seen}.)"
         today = time.strftime("%Y-%m-%d")
         if not self.notion or not self._owner_check() or _read_marker(BRIEFING_MARKER) == today:
             return prompt
@@ -2012,8 +2237,13 @@ class Aria(DuetCoordinatorMixin):
                          or self._dictating())
         v = self.vision
         face_age = None
-        if getattr(v, "_running", False) and getattr(v, "_camera_index", None) is not None:
-            face_age = time.time() - (getattr(v, "_last_face_at", 0.0) or 0.0)
+        may_look = getattr(v, "_may_look", None)
+        camera_active = (getattr(v, "_running", False)
+                         and getattr(v, "_camera_index", None) is not None
+                         and (not callable(may_look) or may_look()))
+        last_face = getattr(v, "_last_face_at", 0.0) or 0.0
+        if camera_active and last_face > 0:
+            face_age = time.time() - last_face
         try:
             idle = idle_seconds()
         except Exception:
@@ -2073,7 +2303,7 @@ class Aria(DuetCoordinatorMixin):
     def _wait_for_wake(self) -> bool:
         """Blocks until Aria should wake up. Returns True if she should."""
         if not getattr(getattr(self, "companion", None), "on", False):
-            self.ui.set_state("sleeping")       # (the companion, when she stays, is already showing)
+            self.ui.set_state("companion")      # standby is always awake companion mode (no sleeping mode)
         if self.option == 2:
             heard = self.wake.listen_for_wake_word(stop_event=self._wake_event)
             # the camera keeps running while she's awake, like in typing mode: posture, "who's there",
@@ -2192,12 +2422,6 @@ class Aria(DuetCoordinatorMixin):
                 if (matches_phrase(["go to sleep", "goodbye"], user_input) if dictating else wants_sleep(user_input)):
                     self._go_to_sleep("Alright, going to sleep.", by_user=True)
                     break
-
-                if not dictating and Duet.wanted(user_input):
-                    self._duet(user_input)
-                    last_interaction = time.time()
-                    timeout = CHAT_TIMEOUT
-                    continue
 
                 if not dictating and matches_phrase(SHUTDOWN_PHRASES, user_input):
                     self.speak("Shutting down.")

@@ -26,9 +26,10 @@ def read_battery(root="/sys/class/power_supply"):
 
 
 class BatteryWatch:
-    def __init__(self, say, read=read_battery):
+    def __init__(self, say, read=read_battery, recently_warned=None):
         self.say = say               # fn(text): Aria announces it
         self.read = read
+        self.recently_warned = recently_warned
         self.warned = set()
 
     def check(self):
@@ -42,6 +43,9 @@ class BatteryWatch:
         for level in sorted(LEVELS):
             if pct <= level and level not in self.warned:
                 self.warned.update(l for l in LEVELS if l >= level)
+                # Critical floor (7%) always speaks; skip the softer 15% repeat if ProactiveGate just nudged
+                if level > min(LEVELS) and self.recently_warned and self.recently_warned():
+                    return None
                 text = (f"Battery's at {pct} percent, you might want to plug me in." if level > min(LEVELS)
                         else f"Battery's almost empty, {pct} percent. Plug in soon or save your work.")
                 self.say(text)

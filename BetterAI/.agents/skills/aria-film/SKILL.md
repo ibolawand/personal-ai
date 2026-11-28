@@ -23,6 +23,18 @@ the PNGs you make yourself (your image viewing tool) and judge them; don't hand 
   motion use the normal grabs.
 - Avoid `name*N`: it grabs the whole screen area and catches other windows.
 
+## Things that matter in practice (2026-11-22)
+- With a VRM, copy it to a temp folder and pass that path (`--model /tmp/x/aria_new.vrm`): a path inside ui/avatar
+  sometimes fails to load ("Failed to fetch" → you'd film the built-in figure).
+- `ARIA_LOOK_SNAPSHOT=1` is the reliable way to get pictures; its frame spacing is uneven, so judge speed from logged
+  `window.aria.debug().t`, not from shot spacing. `closeUp(x, y, height, yaw)`: yaw is in radians.
+- The look tool draws her on a plain background (no window behind her). To see her on a real app, use the RUNNING
+  Aria: `.venv/bin/python -m ui.instance act:perch` (any `window.aria.act` name) and grab the real screen with
+  `PIL.ImageGrab.grab()`. Lala's own windows are on that screen: look only at Aria, save nothing outside the folder
+  you were given, and never send it anywhere.
+- Useful reads: `window.aria.clipStats()` (hand/forearm depth inside her body), `window.aria.tailColliders()`,
+  `window.aria.where(...)`, `window.aria.guard(false)` (to see a pose without the arm guard).
+
 ## A contact sheet of a gesture
 Take named steps every 120–300 ms across the gesture (e.g. 16 frames), then tile them:
 

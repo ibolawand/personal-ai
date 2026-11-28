@@ -1,4 +1,5 @@
 import random
+import re
 
 
 class EmotionEngine:
@@ -7,16 +8,16 @@ class EmotionEngine:
 
         self.triggers = {
             "positive": ["thank you", "thanks", "please", "love", "great", "awesome", "good", "nice"],
-            "negative": ["shut up", "stupid", "idiot", "dumb", "hate", "useless", "shut", "stfu", "ugly"]
+            "negative": ["shut up", "stupid", "idiot", "dumb", "hate", "useless", "stfu", "ugly"]
         }
 
     def process(self, user_input: str):
-        text = user_input.lower()
+        text = (user_input or "").lower()
         for word in self.triggers["positive"]:
-            if word in text:
+            if re.search(rf"\b{re.escape(word)}\b", text):
                 self.mood = min(100, self.mood + 10)
         for word in self.triggers["negative"]:
-            if word in text:
+            if re.search(rf"\b{re.escape(word)}\b", text):
                 self.mood = max(-100, self.mood - 25)
 
     def get_mood_label(self):

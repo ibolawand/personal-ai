@@ -50,7 +50,7 @@ class ArduinoLEDController:
         self._handshake_timeout = handshake_timeout
 
         self._serial: Optional[serial.Serial] = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._connected = False
 
@@ -96,11 +96,15 @@ class ArduinoLEDController:
 
     def set_rgb(self, r: int, g: int, b: int) -> bool:
         """Not currently called from Aria.py but matches the sketch's RGB: command."""
+        r, g, b = (max(0, min(255, int(v))) for v in (r, g, b))
         return self._write(f"RGB:{r},{g},{b}")
 
     def set_effect(self, effect: str) -> bool:
         """Matches the sketch's EFFECT: command (solid, breathe, pulse, flicker)."""
-        return self._write(f"EFFECT:{effect}")
+        clean = (effect or "").strip().lower()
+        if clean not in ("solid", "breathe", "pulse", "flicker", "talking"):
+            return False
+        return self._write(f"EFFECT:{clean}")
 
     def set_brightness(self, value: int) -> bool:
         """Not currently called from Aria.py but matches the sketch's BRIGHT: command."""

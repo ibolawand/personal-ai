@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acknowledgement, focusStage, focusBody, writing, conversationMotion, activeBody, LISTEN, listenStep, listenAway, listenNod, turnCue, WINDOW_VISIT, planWindowVisit, windowVisitMotion, CHARACTER_MOODS, characterAccent, characterMood, vrmCharacterExpressions, poseTransitionTime } from './presence.mjs';
-import { listeningNod } from './claudelogic.mjs';
+import { acknowledgement, focusStage, focusBody, writing, activeBody, LISTEN, listenStep, listenAway, listenNod, turnCue, WINDOW_VISIT, planWindowVisit, windowVisitMotion, CHARACTER_MOODS, BODY_MOODS, FACE_MOOD_CHANNELS, bodyMood, bodyMoodFor, bodyMoodFace, bodyCueStep, bodyCueActive, cutBodyCue, bodyCueLevel, bodyMoodChoice, BODY_CUE_MIN_SWITCH, characterAccent, headTurn, limitHeadTurn, HEAD_TURN_LIMIT, characterMood, vrmCharacterExpressions, clampPresetBlink, hasArkitFace, blinkExpressions, blinkPair, blinkWeights, faceTargets, poseTransitionTime, moodDynamics, planIdleFollowUp, cursorBreezeStep, trackWindowEdges, seatBalanceStep, createMicroExpressions, triggerMicroBlink, microExpressionStep } from './presence.mjs';
 import * as THREE from './vendor/three.module.js';
 import { buildFigure } from './figure.mjs';
 import { makeIK } from './piano.mjs';
 import { buildFocusDesk } from './focusdesk.mjs';
-import { BONES, poseFor, pianoLayout, PIANO, chooseIdle, gesture, GESTURES } from './logic.mjs';
+import { BONES, FACE_PARTS, poseFor, pianoLayout, PIANO, chooseIdle, gesture, GESTURES } from './logic.mjs';
 
 test('acknowledgements are brief, bounded and reject unknown events', () => {
   assert.equal(acknowledgement('failed', 1), null);
@@ -38,13 +37,8 @@ test('desk puts hands down after sitting, lifts them before standing and survive
   }
 });
 
-test('writing pauses and conversation listening stays subtle and points toward either partner', () => {
+test('writing pauses during focus desk work', () => {
   assert.ok(writing(10).pause > writing(3).pause);
-  assert.ok(conversationMotion(1, 'claude', -1).gaze < 0);
-  assert.ok(conversationMotion(1, 'claude', 1).gaze > conversationMotion(1, 'aria', 1).gaze);
-  assert.deepEqual(conversationMotion(1, 'off'), { gaze: 0, nod: 0 });
-  assert.equal(listeningNod(1, 'talking'), 0);
-  assert.ok(listeningNod(1, 'listening') <= 0.05);
 });
 
 test('the real desk and built-in rig animate with finite transforms through a complete work/break cycle', () => {
@@ -278,6 +272,90 @@ test('expressive brows return to neutral and a smile yields to speech', () => {
 });
 
 
+test('blinking uses whichever eyelids the model has', () => {
+  assert.deepEqual(blinkExpressions(['blink', 'blinkLeft', 'blinkRight']), ['blink']);
+  assert.deepEqual(blinkExpressions(['blinkLeft', 'blinkRight', 'happy']), ['blinkLeft', 'blinkRight']);
+  assert.deepEqual(blinkExpressions(['EyeBlinkLeft', 'EyeBlinkRight']), ['EyeBlinkLeft', 'EyeBlinkRight']);
+  assert.deepEqual(blinkExpressions(['happy']), []);
+});
+test('a normal blink closes and opens both eyes together, and leaves the mood on both sides', () => {
+  assert.deepEqual(blinkPair(['blink', 'blinkLeft', 'blinkRight']), ['blinkLeft', 'blinkRight']);
+  assert.equal(blinkPair(['blink']), null);
+  let closed = false;
+  for (let i = -2; i <= 15; i++) {
+    const out = blinkWeights(i / 60, 0, 1, 1);
+    assert.equal(out[0], out[1], `frame ${i}: ${out}`);
+    if (out[0] > 0.5) closed = true;
+  }
+  assert.ok(closed);
+  assert.deepEqual(blinkWeights(0.21, 0, 1, 1), [0, 0]);
+  assert.deepEqual(blinkWeights(0, 0, 1, 1), [0, 0]);
+  for (const heavy of [0.15, 0.4, 0.7]) {           // a mood's heavy lids stay equal after the blink
+    const out = blinkWeights(0.21, 0, 1, 1);
+    assert.equal(Math.max(heavy, out[0]), Math.max(heavy, out[1]));
+  }
+});
+test('a face is layered parts: a smile is mouth, cheek and eyes; curious is brows and wider eyes', () => {
+  const out = {};
+  faceTargets(out, { mood: 'amused', strength: 1 });
+  assert.ok(out.smile > 0.3 && out.cheek > 0.2 && out.eyeSquint > 0.08, JSON.stringify(out));
+  faceTargets(out, { mood: 'curious', strength: 1 });
+  assert.ok(out.browUp >= 0.28 && out.browTilt >= 0.09 && out.eyeWide >= 0.16 && out.smile < 0.1, JSON.stringify(out));
+  faceTargets(out, { state: 'thinking' });
+  assert.ok(out.browDown >= 0.09 && out.mouthPress >= 0.1 && out.smile === 0, JSON.stringify(out));
+  faceTargets(out, { state: 'speaking', speechBeat: 1 });
+  assert.ok(out.browUp >= 0.07 && out.cheek >= 0.02 && out.eyeSquint >= 0.015, JSON.stringify(out));
+  faceTargets(out, { state: 'speaking', speechBeat: 0 });
+  assert.equal(out.browUp, 0);
+  faceTargets(out, { state: 'listening' });
+  assert.ok(out.smile >= 0.1 && out.smile < 0.2);
+  faceTargets(out, { happy: 1 });
+  assert.ok(out.smile >= 0.45 && out.cheek >= 0.2 && out.eyeSquint >= 0.1);
+  faceTargets(out, { state: 'idle' });
+  for (const p of FACE_PARTS) assert.equal(out[p], 0);
+});
+
+test('the layered parts reach the model as shapes, and never as a blink', () => {
+  const arkit = ['BrowInnerUp', 'BrowDownLeft', 'BrowDownRight', 'BrowOuterUpLeft', 'BrowOuterUpRight',
+    'CheekSquintLeft', 'CheekSquintRight', 'EyeSquintLeft', 'EyeSquintRight', 'EyeWideLeft', 'EyeWideRight',
+    'MouthSmileLeft', 'MouthSmileRight', 'MouthFrownLeft', 'MouthFrownRight', 'MouthPressLeft', 'MouthPressRight',
+    'JawOpen', 'NoseSneerLeft', 'NoseSneerRight'];
+  const face = vrmCharacterExpressions({ smile: 1, cheek: 0.8, eyeSquint: 0.6, browUp: 0.5, browDown: 0.4,
+                                         mouthPress: 0.5, jaw: 0.3 }, arkit);
+  assert.ok(face.MouthSmileLeft > 0.5 && face.CheekSquintLeft > 0.3 && face.EyeSquintLeft > 0.1);
+  assert.ok(face.BrowInnerUp > 0.2 && face.BrowDownLeft > 0.15 && face.MouthPressLeft > 0.15);
+  const tilted = vrmCharacterExpressions({ browUp: 0.5, browTilt: 0.4 }, arkit);
+  assert.ok(tilted.BrowOuterUpLeft > tilted.BrowOuterUpRight);
+  assert.equal(face.blink, undefined);
+  const standard = ['happy', 'relaxed', 'surprised', 'angry', 'sad'];
+  const vrm0 = vrmCharacterExpressions({ smile: 1, relaxed: 0.5, browUp: 0.6, eyeWide: 0.5, browDown: 0.4 }, standard);
+  assert.ok(vrm0.happy >= 0.15 && vrm0.relaxed >= 0.5 && vrm0.surprised >= 0.2 && vrm0.angry >= 0.08);
+  assert.equal(vrm0.blink, undefined);                     // eye squint would otherwise land on the eyelids
+  const reused = { stale: 1 };
+  vrmCharacterExpressions({}, standard, reused);
+  assert.equal(reused.stale, 0);
+});
+
+test('a PerfectSync face map gets brows, cheeks and a smile that reaches the eyes', () => {
+  const arkit = ['BrowInnerUp', 'BrowDownLeft', 'BrowDownRight', 'BrowOuterUpLeft', 'BrowOuterUpRight',
+    'CheekSquintLeft', 'CheekSquintRight', 'EyeSquintLeft', 'EyeSquintRight', 'EyeWideLeft', 'EyeWideRight',
+    'MouthSmileLeft', 'MouthSmileRight', 'MouthFrownLeft', 'MouthFrownRight', 'MouthPressLeft', 'MouthPressRight',
+    'JawOpen', 'NoseSneerLeft', 'NoseSneerRight'];
+  assert.equal(hasArkitFace(arkit), true);
+  assert.equal(hasArkitFace(['MouthSmileLeft', 'MouthSmileRight']), false);
+  const amused = vrmCharacterExpressions({ amused: 0.5 }, arkit);
+  assert.ok(amused.MouthSmileLeft > 0.15 && amused.CheekSquintLeft > 0.15);
+  assert.equal(amused.happy, undefined, 'the face map carries the expression, not a doubled preset');
+  const happy = vrmCharacterExpressions({ happy: 1 }, arkit);
+  assert.ok(happy.CheekSquintLeft >= 0.3 && happy.MouthSmileRight >= 0.5);
+  const none = vrmCharacterExpressions({}, arkit);
+  assert.equal(none.MouthSmileLeft, 0);                     // the smile goes when the mood does
+  assert.equal(none.BrowInnerUp, 0);
+  const custom = vrmCharacterExpressions({ curious: 0.7 }, [...arkit, 'curious']);
+  assert.equal(custom.curious, 0.7);                        // the model's own expression wins
+  assert.equal(custom.BrowInnerUp, 0);
+});
+
 test('imported avatars get restrained mood fallbacks without stale expressions', () => {
   const supported = ['happy', 'relaxed', 'sad', 'angry', 'Surprised'];
   const curious = vrmCharacterExpressions({ curious: 1 }, supported);
@@ -436,4 +514,384 @@ test('brace protects the upper chest without raising the hand over her mouth, on
     assert.ok(wrist.y < -0.05 && wrist.y > -0.1, 'wrist stays below shoulder height');
     assert.ok(Math.abs(wrist.x) < 0.03 && wrist.z > 0.3, 'forearm folds across the chest and stays forward');
   }
+});
+
+
+test('the dress seat puts her hands on her thighs, not between her knees', () => {
+  for (const mood of ['sad', 'shy', 'sleepy', 'thinking', 'happy', 'amused', 'uncertain', 'angry', 'curious']) {
+    const ik = bodyMood(mood, 1, { sitting: true, dressSit: true }).ik;
+    assert.ok(ik, mood);
+    for (const side of ['left', 'right']) {
+      if (!ik[side]) continue;
+      assert.ok(ik[side].at[1] >= 0.55, `${mood} ${side} hand is above the thigh`);
+    }
+  }
+});
+
+test('bell sleeves keep the forearms down instead of pointing the cuffs at the camera', () => {
+  const bell = bodyMood('focused', 1, { bellSleeves: true }).arms;
+  const old = bodyMood('focused', 1).arms;
+  assert.ok(bell.leftLowerArm[1] > old.leftLowerArm[1] + 0.7);
+  assert.ok(Math.abs(bell.leftUpperArm[2]) > 1.1);
+  assert.equal(bodyMood('focused', 1, { bellSleeves: true }).hands.left, 'relaxed');
+});
+
+test('every body mood has a pose, fades with strength, and keeps the legs still when sitting', () => {
+  for (const mood of BODY_MOODS) {
+    const full = bodyMood(mood, 1, { t: 1.3 });
+    assert.ok(Object.keys(full.bones).length > 0, mood);
+    for (const angles of Object.values(full.bones)) assert.ok(angles.every(v => Number.isFinite(v)), mood);
+    const none = bodyMood(mood, 0, { t: 1.3 });
+    assert.deepEqual(none.bones, {}, mood);
+    const half = bodyMood(mood, 0.5, { t: 1.3 }).bones;
+    const strong = bodyMood(mood, 1, { t: 1.3 }).bones;
+    for (const [name, angles] of Object.entries(half)) {
+      assert.ok(Math.abs(angles[0]) <= Math.abs(strong[name][0]) + 1e-9, mood + ' ' + name);
+    }
+    const sitting = bodyMood(mood, 1, { sitting: true, t: 1.3 }).bones;
+    for (const leg of ['hips', 'leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg', 'leftFoot', 'rightFoot']) {
+      assert.equal(sitting[leg], undefined, mood + ' ' + leg);
+    }
+  }
+});
+
+test('body moods come from what she is doing, and sleepiness wins', () => {
+  assert.equal(bodyMoodFor({ state: 'thinking' }), 'thinking');
+  assert.equal(bodyMoodFor({ gesture: 'curious' }), 'curious');
+  assert.equal(bodyMoodFor({ gesture: 'wave' }), 'happy');
+  assert.equal(bodyMoodFor({ gesture: 'sigh' }), 'sad');
+  assert.equal(bodyMoodFor({ mood: 'amused' }), 'happy');
+  assert.equal(bodyMoodFor({ tired: 0.8 }), null);       // tired at night: no head-down pose all evening
+  assert.equal(bodyMoodFor({}), null);
+});
+
+
+test('mood arms are absolute targets, not idle-swing offsets', () => {
+  for (const mood of ['thinking', 'curious', 'focused', 'amused', 'uncertain', 'angry']) {
+    const body = bodyMood(mood, 1, { t: 1 });
+    assert.ok(body.arms, mood);
+    assert.equal(body.armWeight, 1, mood);
+    for (const [name, angles] of Object.entries(body.arms)) {
+      assert.ok(['leftUpperArm', 'rightUpperArm', 'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand',
+                 'leftShoulder', 'rightShoulder'].includes(name), mood + ' ' + name);
+      assert.ok(angles.every(v => Number.isFinite(v)), mood + ' ' + name);
+    }
+  }
+  assert.equal(bodyMood('thinking', 1, { t: 1 }).arms.rightUpperArm[2], 0.9);
+  assert.equal(bodyMood('focused', 1, { t: 1 }).arms.leftUpperArm[2], -1.28);
+  assert.ok(bodyMood('angry', 1, { t: 1 }).arms.rightUpperArm);
+});
+
+test('mood face turns stay under the limit, except shy', () => {
+  for (const mood of BODY_MOODS) {
+    if (mood === 'shy') continue;
+    assert.ok(Math.abs(headTurn(bodyMood(mood, 1, { t: 0.7 }).bones)) <= HEAD_TURN_LIMIT + 1e-9, mood);
+  }
+  for (const mood of ['amused', 'uncertain', 'sleepy', 'angry', 'curious']) {
+    assert.ok(Math.abs(headTurn(bodyMood(mood, 1, { sitting: true, t: 0.7 }).bones)) <= HEAD_TURN_LIMIT + 1e-9, mood);
+  }
+  const tooFar = { spine: [0, 0.3, 0], chest: [0, 0.2, 0], neck: [0, 0.2, 0], head: [0, 0.3, 0] };
+  limitHeadTurn(tooFar);
+  assert.ok(Math.abs(headTurn(tooFar) - HEAD_TURN_LIMIT) < 1e-9);
+  const otherWay = { head: [0, -1.2, 0] };
+  limitHeadTurn(otherWay);
+  assert.equal(headTurn(otherWay), -HEAD_TURN_LIMIT);
+});
+
+test('the seated moods that anchor both hands do it in her own frame', () => {
+  for (const mood of ['amused', 'uncertain', 'sleepy', 'angry', 'curious']) {
+    const body = bodyMood(mood, 1, { sitting: true, t: 1.2 });
+    assert.ok(body.ik, mood);
+    for (const side of ['left', 'right']) {
+      const target = body.ik[side];
+      assert.ok(Array.isArray(target.at) && target.at.length === 3, mood + ' ' + side);
+      assert.ok(Array.isArray(target.pole) && target.pole.length === 3, mood + ' ' + side);
+      assert.ok([...target.at, ...target.pole].every(Number.isFinite), mood + ' ' + side);
+      if (target.point) assert.ok(target.point.length === 3 && target.point.every(Number.isFinite), mood + ' finger direction');
+      assert.ok(target.at[1] > 0.6 && target.at[1] < 0.85, mood + ' ' + side + ' height');
+      assert.ok(target.at[2] > 0.05 && target.at[2] < 0.25, mood + ' ' + side + ' in front');
+    }
+    // the standing arm targets are gone: the seated IK owns both arms
+    assert.equal(body.arms?.leftUpperArm, undefined, mood);
+    assert.equal(body.arms?.rightLowerArm, undefined, mood);
+  }
+  for (const mood of ['happy', 'excited', 'sad', 'surprised', 'thinking']) {
+    assert.equal(bodyMood(mood, 1, { sitting: true, t: 1.2 }).ik, null, mood);
+  }
+  assert.equal(bodyMood('amused', 1, { sitting: true, perched: true }).ik, null);
+  assert.deepEqual(bodyMood('uncertain', 1, { sitting: true, t: 1 }).ik.right.point, [0, 0.65, 0.76]);
+});
+
+test('a sentence mood from Python wins, repeats without a restart, and a very short change is skipped', () => {
+  const first = bodyCueStep(null, { name: 'sad', strength: 0.6, seconds: 2 }, 10);
+  assert.deepEqual({ name: first.name, start: first.start, until: first.until }, { name: 'sad', start: 10, until: 12 });
+  const same = bodyCueStep(first, { name: 'sad', strength: 0.8, seconds: 1 }, 10.6);
+  assert.equal(same.start, 10);                       // the same mood keeps going, no restart
+  assert.equal(same.until, 12);
+  assert.equal(same.strength, 0.8);
+  const short = bodyCueStep(same, { name: 'happy', strength: 0.7, seconds: BODY_CUE_MIN_SWITCH - 0.1 }, 10.9);
+  assert.equal(short.name, 'sad');                    // a flicker does not replace it
+  const long = bodyCueStep(short, { name: 'happy', strength: 0.7, seconds: 1.2 }, 11.0);
+  assert.equal(long.name, 'happy');
+  assert.equal(long.start, 11.0);
+  const expired = { name: 'sad', strength: 0.6, start: 0, until: 1 };
+  assert.equal(bodyCueStep(expired, { name: 'happy', strength: 0.7, seconds: 0.3 }, 5).name, 'happy');
+});
+
+test('cutBodyCue shortens an active sentence mood smoothly on interrupt without extending a nearly-done cue', () => {
+  const active = { name: 'excited', strength: 0.9, start: 10, until: 18 };
+  const cut = cutBodyCue(active, 11, 0.45);
+  assert.equal(cut.name, 'excited');
+  assert.equal(cut.until, 11.45);
+  const endingSoon = { name: 'happy', strength: 0.7, start: 10, until: 11.1 };
+  assert.equal(cutBodyCue(endingSoon, 11, 0.45).until, 11.1);
+  assert.equal(cutBodyCue(endingSoon, 12, 0.45), null);
+  assert.equal(cutBodyCue(null, 11), null);
+});
+
+test('the Python mood is chosen before the slow base and the automatic guess, and expires', () => {
+  const say = { name: 'sad', strength: 0.6, start: 10, until: 12 };
+  const base = { name: 'angry', strength: 0.3, start: 5, until: 95 };
+  let pick = bodyMoodChoice(say, base, 'happy', 10.5);
+  assert.equal(pick.name, 'sad');
+  assert.equal(pick.from, 'sentence');
+  pick = bodyMoodChoice(say, base, 'happy', 12.5);
+  assert.equal(pick.name, 'angry');
+  assert.equal(pick.from, 'base');
+  assert.deepEqual(bodyMoodChoice(null, null, 'happy', 1), { name: 'happy', strength: null, from: 'auto' });
+  assert.equal(bodyMoodChoice(null, null, null, 1), null);
+});
+
+test('a body cue fades in and out instead of snapping', () => {
+  const cue = { name: 'sad', strength: 0.6, start: 10, until: 12 };
+  assert.equal(bodyCueLevel(cue, 10), 0);
+  assert.equal(bodyCueLevel(cue, 10.2), 1);
+  assert.ok(bodyCueLevel(cue, 11.9) > 0 && bodyCueLevel(cue, 11.9) < 1);
+  assert.equal(bodyCueLevel(cue, 12), 0);
+  assert.equal(bodyCueActive(cue, 12), null);
+});
+
+test('angry folds her forearms across her chest instead of dropping her arms', () => {
+  const arms = bodyMood('angry', 1, { t: 1.1 }).arms;
+  assert.ok(arms.leftUpperArm[2] < -0.7 && arms.leftUpperArm[2] > -1.1, 'left elbow down and out');
+  assert.ok(arms.rightUpperArm[2] > 1.0, 'right elbow down and out');
+  assert.ok(arms.leftLowerArm[1] < -1.0, 'left forearm folded');
+  assert.ok(arms.rightLowerArm[1] > 1.4, 'right forearm folded');
+  assert.equal(bodyMood('angry', 1, { t: 1.1 }).ik, null);
+});
+
+test('the thick hoodie on the floor keeps her hands on her knees in every mood (no arm pose, no hand targets)', () => {
+  for (const mood of ['sad', 'shy', 'thinking', 'happy', 'curious', 'angry', 'amused', 'focused', 'sleepy', 'excited', 'uncertain', 'surprised']) {
+    const b = bodyMood(mood, 1, { sitting: true, hoodie: true });
+    assert.equal(b.ik, null, mood);
+    assert.ok(!b.arms || !Object.keys(b.arms).some(n => /Arm|Hand/.test(n)), mood);
+    assert.ok(!Object.keys(b.bones).some(n => /UpperArm|LowerArm|Hand$/.test(n) && b.bones[n].some(v => v)), mood);
+  }
+  // the old slim models still place their seated hands
+  assert.ok(bodyMood('amused', 1, { sitting: true }).ik?.left);
+});
+
+test('perched on a window edge, moods keep her hands resting on her thighs instead of applying standing arms', () => {
+  for (const mood of BODY_MOODS) {
+    const b = bodyMood(mood, 1, { perched: true, hoodie: true });
+    assert.equal(b.ik, null, mood);
+    assert.ok(!b.arms || !Object.keys(b.arms).some(n => /UpperArm|LowerArm|Hand$/.test(n)), mood);
+    assert.ok(!Object.keys(b.bones).some(n => /UpperArm|LowerArm|Hand$/.test(n) && b.bones[n].some(v => v)), mood);
+  }
+});
+
+test('seated and perched moods soften downward head pitch so she never stares permanently at her lap', () => {
+  for (const mood of ['sad', 'sleepy', 'shy', 'angry']) {
+    const stand = bodyMood(mood, 1, { t: 0.5 }).bones;
+    const floor = bodyMood(mood, 1, { sitting: true, hoodie: true, t: 0.5 }).bones;
+    const edge = bodyMood(mood, 1, { perched: true, hoodie: true, t: 0.5 }).bones;
+    const standDrop = (stand.head?.[0] || 0) + (stand.neck?.[0] || 0);
+    const floorDrop = (floor.head?.[0] || 0) + (floor.neck?.[0] || 0);
+    const edgeDrop = (edge.head?.[0] || 0) + (edge.neck?.[0] || 0);
+    assert.ok(edgeDrop < standDrop, `${mood} perched softens head drop (${edgeDrop.toFixed(3)} vs ${standDrop.toFixed(3)})`);
+    assert.ok(floorDrop < 0.18, `${mood} floor head+neck drop stays gentle (${floorDrop.toFixed(3)})`);
+    assert.ok(edgeDrop < 0.14, `${mood} perched head+neck drop stays gentle (${edgeDrop.toFixed(3)})`);
+  }
+});
+
+test('explicit body moods drive matching facial expressions and distinct hoodie arm poses', () => {
+  for (const mood of ['angry', 'sad', 'surprised', 'sleepy', 'curious', 'uncertain', 'focused', 'amused']) {
+    const f = bodyMoodFace(mood, 1);
+    assert.ok(f[mood] > 0.5, `${mood} drives face mood channel`);
+  }
+  assert.ok(bodyMoodFace('thinking', 1).focused > 0.4);
+  const out = {};
+  faceTargets(out, { state: 'idle', bodyMood: 'happy', bodyStrength: 1 });
+  assert.ok(out.smile > 0.3 && out.cheek > 0.15);
+  faceTargets(out, { state: 'idle', bodyMood: 'angry', bodyStrength: 1 });
+  assert.ok(out.browDown > 0.25 && out.mouthPress > 0.15);
+  faceTargets(out, { state: 'idle', bodyMood: 'surprised', bodyStrength: 1 });
+  assert.ok(out.eyeWide > 0.4 && out.browUp > 0.3);
+  // Hoodie moods are distinct poses, not one copy-pasted arm target
+  const c = bodyMood('curious', 1, { hoodie: true }).arms.rightUpperArm;
+  const u = bodyMood('uncertain', 1, { hoodie: true }).arms.rightUpperArm;
+  const a = bodyMood('amused', 1, { hoodie: true }).arms.rightUpperArm;
+  assert.ok(Math.abs(c[0] - u[0]) > 0.2 && Math.abs(u[0] - a[0]) > 0.2, 'hoodie moods have distinct arm silhouettes');
+});
+
+test('standing face-contact moods emit faceIk while seated/perched/walking clear it, and standing moods are asymmetric', () => {
+  for (const [mood, kind] of [['curious', 'chin'], ['thinking', 'chin'], ['amused', 'mouth']]) {
+    const stand = bodyMood(mood, 1, { hoodie: true, t: 0.8 });
+    assert.equal(stand.faceIk?.kind, kind, `${mood} standing emits ${kind} faceIk`);
+    assert.equal(bodyMood(mood, 1, { sitting: true, hoodie: true, t: 0.8 }).faceIk, null, `${mood} floor sit clears faceIk`);
+    assert.equal(bodyMood(mood, 1, { perched: true, hoodie: true, t: 0.8 }).faceIk, null, `${mood} perched clears faceIk`);
+    assert.equal(bodyMood(mood, 1, { walking: true, hoodie: true, t: 0.8 }).faceIk, null, `${mood} walking clears faceIk`);
+  }
+  // Standing two-handed moods break robotic left/right mirror symmetry
+  for (const mood of ['happy', 'excited', 'surprised', 'shy', 'sad', 'sleepy']) {
+    const arms = bodyMood(mood, 1, { hoodie: true, t: 0 }).arms;
+    const l = arms.leftUpperArm, r = arms.rightUpperArm;
+    const diff = Math.abs(l[0] - r[0]) + Math.abs(l[2] + r[2]) + Math.abs((l[3] || 0) - (r[3] || 0));
+    assert.ok(diff > 0.02, `${mood} standing arms are subtly asymmetric (diff=${diff.toFixed(3)})`);
+  }
+  assert.ok(bodyMoodFace('thinking', 1).thinking > 0.5, 'thinking drives its own contemplative face channel');
+  assert.ok(bodyMoodFace('shy', 1).shy > 0.5, 'shy drives its own shy face channel');
+  assert.ok(bodyMood('focused', 1, { hoodie: true, t: 0 }).arms.leftUpperArm[0] <= -0.30, 'focused clears hoodie chest');
+});
+
+test('moodDynamics scales movement tempo, spring responsiveness, blink cadence, and happyEyes', () => {
+  const excited = moodDynamics('excited', 1, 0);
+  const sleepy = moodDynamics('sleepy', 1, 0.8);
+  assert.ok(excited.idleTempo > 1.15 && excited.followScale < 0.85 && excited.headHzScale > 1.15);
+  assert.ok(excited.happyEyesBoost > 0.15);
+  assert.ok(sleepy.idleTempo < 0.78 && sleepy.followScale > 1.25 && sleepy.blinkSlowScale > 1.20);
+  assert.equal(sleepy.happyEyesBoost, 0);
+  // Bounded even at extreme values
+  assert.ok(moodDynamics('sleepy', 2, 2).idleTempo >= 0.68);
+});
+
+test('planIdleFollowUp chains complementary second beats and prefers pushBook when near a prop', () => {
+  const afterLook = planIdleFollowUp('lookAround', { perched: false, settledCalm: 0.5 }, 0.1, 0.2);
+  assert.ok(afterLook && afterLook.delay > 0.5 && ['daydream', 'tailGlance', 'quietGlance', 'smile'].includes(afterLook.act.gesture));
+  const afterStrollProp = planIdleFollowUp('stroll', { perched: false, nearProp: true }, 0.2, 0.4);
+  assert.equal(afterStrollProp?.act.gesture, 'pushBook');
+  const afterPerch = planIdleFollowUp('perch', { perched: true, canCross: true }, 0.1, 0.1);
+  assert.equal(afterPerch?.act.gesture, 'crossAnkles');
+  for (const finished of ['stroll', 'curious', 'lookAround']) {
+    for (let i = 0; i < 20; i++) {
+      const fu = planIdleFollowUp(finished, { perched: false }, 0.05, i / 20);
+      assert.notEqual(fu?.act.gesture, 'swayHum');
+    }
+  }
+  assert.equal(planIdleFollowUp('lookAround', {}, 0.99, 0.5), null);
+  assert.equal(planIdleFollowUp('unknownAction', {}, 0.1, 0.5), null);
+});
+
+test('cursorBreezeStep triggers directional hair/eye/lean impulse on fast cursor whip and ignores normal hover', () => {
+  let s = cursorBreezeStep(null, -0.55, 0.85, false, 1.0, 1 / 60);
+  assert.equal(s.justTriggered, false);
+  // Gentle normal hover (< 2.2 m/s) — even when batched on the same animation tick — does NOT trigger a glitch
+  s = cursorBreezeStep(s, -0.50, 0.85, true, 1.001, 1 / 60);
+  assert.equal(s.justTriggered, false);
+  // Render-loop decay with `undefined` must NOT erase last pointer (x, y, t)
+  s = cursorBreezeStep(s, undefined, undefined, false, 1.08, 1 / 60);
+  assert.equal(s.x, -0.50);
+  // Fast horizontal whip (> 1.85 m/s) straight across her head between 15 Hz polls
+  s = cursorBreezeStep(s, 0.55, 0.86, true, 1.147, 0.067);
+  assert.equal(s.justTriggered, true);
+  assert.ok(s.weight < 1e-6, 'starts smoothly near 0 on trigger frame');
+  s = cursorBreezeStep(s, undefined, undefined, false, 1.24, 0.09);
+  assert.ok(s.weight > 0.4 && s.breezeX > 0.10 && s.lookX > 0.20 && s.leanZ < -0.02 && s.surprised > 0.05);
+  // Decays cleanly back to 0
+  s = cursorBreezeStep(s, null, null, false, 2.5, 0.05);
+  assert.equal(s.weight, 0);
+
+  const known = new Set();
+  assert.equal(trackWindowEdges(known, [{ id: 10, x: 200 }], []), 0, 'first seed stays silent');
+  assert.equal(trackWindowEdges(known, [{ id: 10, x: 200 }, { id: 11, x: -250 }], []), -1, 'new left window flags -1');
+  assert.equal(trackWindowEdges(known, [{ id: 11, x: -250 }], []), 0, 'existing window stays silent');
+});
+
+test('seatBalanceStep triggers inertia counter-lean on window shift and precarious wobble on seat loss', () => {
+  // Micro 2 px jitter is ignored
+  let s = seatBalanceStep(null, { dx: 2, dy: 1, lost: false }, 1.0, 1 / 60);
+  assert.equal(s.justTriggered, false);
+  assert.equal(s.weight, 0);
+  // Sliding window right (+60 px) pitches Aria left (-dir) briefly with balance arms
+  s = seatBalanceStep(s, { dx: 60, dy: 0, lost: false }, 1.05, 1 / 60);
+  assert.equal(s.justTriggered, true);
+  s = seatBalanceStep(s, null, 1.13, 1 / 60);
+  assert.ok(s.weight > 0.5 && s.leanZ < -0.02 && s.armOut > 0.10 && s.lookY < -0.20 && s.surprised > 0.05);
+  // Decays back to 0 cleanly
+  s = seatBalanceStep(s, null, 2.2, 0.05);
+  assert.equal(s.weight, 0);
+  // Lost seat triggers a precarious balance wobble before hopDown
+  s = seatBalanceStep(s, { dx: 0, dy: 0, lost: true }, 3.0, 1 / 60);
+  assert.equal(s.justTriggered, true);
+  s = seatBalanceStep(s, null, 3.10, 1 / 60);
+  assert.ok(s.weight > 0.5 && s.armOut > 0.10 && s.surprised > 0.1);
+});
+
+test('faceTargets drives living brow/eye micro-expressions across listening, thinking, and speaking', () => {
+  const l1 = {}, l2 = {};
+  faceTargets(l1, { state: 'listening', t: 0.5 });
+  faceTargets(l2, { state: 'listening', t: 3.2 });
+  assert.ok(l1.cheek > 0 && l1.eyeWide > 0, 'listening has soft cheek warmth and attentive eyes');
+  assert.notEqual(l1.browUp, l2.browUp, 'listening brows breathe subtly over time');
+
+  const th1 = {}, th2 = {};
+  faceTargets(th1, { state: 'thinking', t: 0.5 });
+  faceTargets(th2, { state: 'thinking', t: 4.0 });
+  assert.notEqual(th1.browTilt, th2.browTilt, 'thinking brow tilt shifts naturally over time');
+
+  const sp = {};
+  faceTargets(sp, { state: 'speaking', speechBeat: 1 });
+  assert.ok(sp.browUp >= 0.12 && sp.eyeWide >= 0.05 && sp.browTilt >= 0.08, 'speaking emphasis lifts brows and eyes');
+
+  // turnCue starts with a brief forward anticipation gather before the speaking intake lift, with spine & staggered shoulders
+  const anti = turnCue('thinking', 'speaking', 0.04).bones;
+  const peak = turnCue('thinking', 'speaking', 0.36).bones;
+  assert.ok(anti.chest[0] > 0 && peak.chest[0] < -0.05, 'anticipation dip before brisk speaking intake');
+  assert.ok(peak.spine[0] < 0 && peak.leftShoulder[2] !== -peak.rightShoulder[2], 'spine joins and shoulders stagger');
+});
+
+test('microExpressionStep drives 0.10–0.18 base mood, double-blink anti-chaining, eyelid clamping, and turn/jump/speech cues', () => {
+  const m = createMicroExpressions(0.42);
+  // 1) Awake idle maintains a subtle 0.10–0.18 living base mood that yields to strong conflicting emotions
+  microExpressionStep(m, { t: 1.0, state: 'idle' }, 1 / 60);
+  assert.ok(m.baseMood >= 0.10 && m.baseMood <= 0.18, `baseMood in [0.10, 0.18]: ${m.baseMood}`);
+  assert.ok(m.parts.relaxed >= 0.10 && m.parts.smile > 0.02, 'warm idle micro-expression');
+  microExpressionStep(m, { t: 1.1, state: 'idle', angry: 1 }, 1 / 60);
+  assert.ok(m.baseMood < 0.04, `angry suppresses warm baseMood: ${m.baseMood}`);
+
+  // 2) Forced high random values (> 0.90) trigger one double-blink beat, then block triple-blinking on the next beat
+  const mb = createMicroExpressions(0.5);
+  mb.blinkAt = 1.0;
+  microExpressionStep(mb, { t: 1.25, state: 'idle' }, 1 / 60, 0.95);
+  const firstGap = mb.blinkAt - 1.25;
+  assert.ok(firstGap > 0.10 && firstGap < 0.16 && mb.wasDouble === true, `double blink scheduled: ${firstGap}`);
+  assert.ok(mb.strength >= 0.78 && mb.strength <= 0.89, `softer second flutter: ${mb.strength}`);
+  const afterSecond = mb.blinkAt + 0.25;
+  microExpressionStep(mb, { t: afterSecond, state: 'idle' }, 1 / 60, 0.95);
+  assert.ok(mb.blinkAt - afterSecond >= 2.35 && mb.wasDouble === false, 'never chains into a triple blink');
+  assert.equal(triggerMicroBlink(mb, afterSecond + 0.05, 0.8), false, 'refractory gap blocks machine-gun blinks');
+
+  // 3) Preset/ARKit blink clamping prevents happy/sad eyelid double-closure
+  const presetBlink = vrmCharacterExpressions({ happy: 0.9, sad: 0.6 }, ['happy', 'sad', 'relaxed'], {}, 1);
+  assert.ok(presetBlink.happy < 0.10, `happy preset yields during blink: ${presetBlink.happy}`);
+  const effPreset = clampPresetBlink(1, { happy: 0.25, sad: 0.5 });
+  assert.ok(effPreset > 0.5 && effPreset < 0.65, `preset blink clamped cleanly: ${effPreset}`);
+
+  // 4) Turn, 3-phase jump (prep -> air -> land), and speech onset/flux reactions
+  const mt = createMicroExpressions(0.3);
+  for (let i = 0; i < 6; i++) microExpressionStep(mt, { t: 2 + i / 60, state: 'idle', turnDir: -1, turnU: 0.35 }, 1 / 60);
+  assert.ok(mt.parts.browUp > 0.13 && mt.parts.browTilt < -0.04 && mt.parts.eyeWide > 0.05, 'walking turn lifts & tilts brows');
+
+  const mj = createMicroExpressions(0.3);
+  microExpressionStep(mj, { t: 3.0, state: 'idle', jumpPrep: 0.9 }, 1 / 60);
+  assert.ok(mj.parts.browDown > 0.10 && mj.parts.eyeSquint > 0.09, 'jump crouch gathers brows & squints');
+  microExpressionStep(mj, { t: 3.2, state: 'idle', jumpAir: 0.95 }, 1 / 60);
+  assert.ok(mj.parts.browUp > 0.22 && mj.parts.eyeWide > 0.22, 'airborne flight lifts brows & widens eyes');
+  microExpressionStep(mj, { t: 3.5, state: 'idle', jumpAir: 0, jumpLand: 0.8, jumpDy: -0.25 }, 1 / 60);
+  assert.ok(mj.parts.eyeSquint > 0.15 && mj.landPulse > 0.8, 'landing absorbs with brief squint');
+
+  const ms = createMicroExpressions(0.3);
+  microExpressionStep(ms, { t: 4.0, state: 'idle', talk: 0 }, 1 / 60);
+  for (let i = 1; i <= 6; i++) microExpressionStep(ms, { t: 4.0 + i / 60, state: 'speaking', talk: 0.65 }, 1 / 60);
+  assert.ok(ms.parts.browUp > 0.14 && ms.parts.eyeWide > 0.06, 'speech onset & voice flux lift brows and eyes');
 });

@@ -1,11 +1,12 @@
-import { armEntry, armRelease, typingEyeStep, typingKeyCount } from './logic.mjs';
+import { jumpClipWeight, JUMP_PREP, rebaseWalkFeet } from './logic.mjs';
+import { armEntry, armRelease, typingEyeStep, typingKeyCount, createAimChain, aimChainStep, crossfadeStep, walkTorsoPolish } from './logic.mjs';
 // The avatar's decisions that need no 3D: poses, blinking, the mouth, where the orbiting props sit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { STATES, BONES, GESTURES, thoughtStep, detailFits, TAP, tapMotion, SETTLE, settles, settleBreath, CATCH, inReach, reachPoint, catchStep, PHRASE, phrasePlan, phraseGesture, TYPING, typingAttention, CUT_S, cutShort, mayStartle, STARTLE_EVERY, FIDGETS, WALK, avatarState, poseFor, idleMotion, gesture, walkCycle, stroll, strollLength,
-  talkMotion, visemes, saccade, chooseIdle, IDLE, SEATED_FIDGETS, sitting, sitPose, LEG, spring, gazeWander, withinLimits, ease, nextBlink, blinkWeight, BLINK, weightShift, mouthWeight, ringPosition, fingerCurl,
-  TRIP, planTrip, trip, tripLength, cutLeg, LEDGE_Y, perchPose, dangle, jump, jumpLength, planPerch, CORNER_CHANCE,
-  PERCHED_FIDGETS, HANDS, crossFits, tiredness, TIRED, DOZE_EVERY, CARRY, carryInput, carrySwing, carryPose, setDown, LAND_S, PEEK, planHide, peekOut, headPastEdge, lookBlink, edgeSit, edgeSitLength, bobMotion, grooveStep, afterMusic, GROOVE, beatClock, beatsAt } from './logic.mjs';
+import { STATES, BONES, GESTURES, DESKTOP_BEATS, thoughtStep, detailFits, TAP, tapMotion, SETTLE, settles, settleBreath, CATCH, inReach, reachPoint, catchStep, PHRASE, phrasePlan, phraseGesture, TYPING, typingAttention, CUT_S, cutShort, mayStartle, STARTLE_EVERY, FIDGETS, WALK, avatarState, poseFor, idleMotion, gesture, walkCycle, walkFootPose, createWalkFeet, walkFeetStep, stroll, strollLength,
+  talkMotion, visemes, saccade, chooseIdle, IDLE, SEATED_FIDGETS, sitting, sitPose, LEG, spring, gazeWander, withinLimits, ease, nextBlink, blinkWeight, BLINK, weightShift, weightOffset, feetOnFloor, footPlantStep, jumpSquash, FACE_PARTS, faceStep, blinkStrengthFor, blinkSlowFactor, thinkingDarts, mouthWeight, ringPosition, fingerCurl, restingHands, fingerLife, springStep, breathAt, walkingIdleScale, settleStep, walkStart, speechOnset, hairSway, clothSway, capsulePush,
+  TRIP, planTrip, trip, tripLength, cutLeg, legLength, LEDGE_Y, LEDGE_HANDS, LEDGE_KNEE_HANDS, PERCH_SHIFT_S, perchPose, perchRest, perchHands, perchArmWeights, perchSwingCalm, seatedIdle, handMeaning, dangle, jump, jumpLength, planPerch, CORNER_CHANCE,
+  PERCHED_FIDGETS, HANDS, crossFits, tiredness, TIRED, DOZE_EVERY, CARRY, carryInput, carrySwing, carryPose, setDown, LAND_S, PEEK, planHide, peekOut, headPastEdge, lookBlink, edgeSit, edgeSitLength, bobMotion, grooveStep, afterMusic, GROOVE, beatClock, beatsAt, dressSitFor, floorSitInDress } from './logic.mjs';
 
 test('the microphone decides between listening and idle', () => {
   assert.equal(avatarState('listening', true), 'listening');
@@ -29,6 +30,7 @@ test('every state has a pose for her whole body, within what a body can do', () 
 });
 test('standing idle her arms are down at her sides and everything else is straight', () => {
   const { bones, expressions } = poseFor('idle');
+  assert.ok(bones.leftUpperArm[2] <= -1.2 && bones.rightUpperArm[2] >= 1.2, 'idle arms hang softly by her sides');
   assert.ok(bones.leftUpperArm[2] < -1 && bones.rightUpperArm[2] > 1);            // down from the T-pose, mirrored
   assert.ok(bones.leftLowerArm[1] < 0 && bones.rightLowerArm[1] > 0);              // elbows a little bent, mirrored
   for (const name of ['hips', 'spine', 'chest', 'neck', 'head', 'leftUpperLeg', 'rightLowerLeg']) {
@@ -90,14 +92,16 @@ test('the wave bends the elbow, lifts and turns the arm, swings, and comes down 
   const end = gesture('wave', GESTURES.wave - 0.001);
   assert.ok(end.weight < 0.01 && Math.abs(end.bones.rightUpperArm[2] - 1.3) < 0.01 && end.lift === 0);   // back at her side
 });
-test('the hop bends her knees, leaves the ground, sinks on landing and settles', () => {
+test('the hop bends her knees, tucks playfully in the air, sinks on landing and settles', () => {
   assert.equal(gesture('hop', 0).lift, 0);
   assert.ok(gesture('hop', 0.12).bones.leftLowerLeg[0] > 0.5 && gesture('hop', 0.12).lift < 0);    // crouched: her body sinks
   const lifts = Array.from({ length: 75 }, (_, i) => gesture('hop', i * 0.01).lift);
   assert.ok(Math.max(...lifts) > 0.1 && Math.min(...lifts) > -0.04);   // never sinks further than her knees let her
-  assert.ok(Math.abs(gesture('hop', 0.45).lift) < 0.005);                          // touching down
-  assert.ok(gesture('hop', 0.5).bones.leftLowerLeg[0] > 0.3);                       // knees give on landing
-  assert.ok(gesture('hop', 0.3).bones.leftLowerLeg[0] < 0.05);                      // legs straight in the air
+  assert.ok(Math.abs(gesture('hop', 0.42).lift) < 0.005);                          // touching down
+  assert.ok(gesture('hop', 0.52).bones.leftLowerLeg[0] > 0.4);                     // knees give on landing
+  const midAir = gesture('hop', 0.28).bones;
+  assert.ok(midAir.leftLowerLeg[0] > 0.35 && midAir.rightLowerLeg[0] > 0.25 && midAir.leftLowerLeg[0] !== midAir.rightLowerLeg[0], 'playful asymmetric knee tuck in the air');
+  assert.ok(midAir.leftUpperArm[2] > -1.0 && midAir.rightUpperArm[2] < 1.0, 'arms open out cheerfully in the air');
   assert.ok(gesture('hop', 0.16).bones.spine[0] > gesture('hop', 0.16).bones.chest[0]);   // her chest follows her spine late
   assert.ok(gesture('hop', GESTURES.hop - 0.001).weight < 0.05);
   assert.equal(gesture('hop', GESTURES.hop), null);
@@ -107,6 +111,45 @@ test('ease arrives in about its time and never overshoots', () => {
   assert.ok(v > 0.95 && v <= 1);
   assert.equal(ease(1, 1, 0.016), 1);
 });
+test('face parts ease in fast and let go slowly, without overshoot or a pop', () => {
+  const face = {}, target = {};
+  for (const p of FACE_PARTS) face[p] = target[p] = 0;
+  target.smile = 1;
+  let last = 0, popped = false, riseHalf = 0;
+  for (let i = 0; i < 90; i++) {
+    faceStep(face, target, 1 / 60);
+    if (!riseHalf && face.smile > 0.5) riseHalf = i;
+    if (face.smile < last - 1e-9 || face.smile > 1) popped = true;
+    last = face.smile;
+  }
+  assert.ok(!popped && face.smile > 0.99, `${face.smile}`);
+  target.smile = 0;
+  let fallHalf = 0;
+  for (let i = 0; i < 60; i++) { faceStep(face, target, 1 / 60); if (!fallHalf && face.smile < 0.5) fallHalf = i; }
+  assert.ok(fallHalf > riseHalf, `in ${riseHalf}, out ${fallHalf}`);   // lets go more slowly than it arrives
+  assert.ok(face.smile < 0.01);
+  for (const p of FACE_PARTS) assert.ok(face[p] >= 0 && face[p] <= 1);
+});
+test('a blink can stop half way, and tired or listening eyes are slower', () => {
+  assert.equal(blinkStrengthFor(0.7), 0.55);
+  assert.equal(blinkStrengthFor(1.4), 1);
+  assert.ok(Math.abs(blinkWeight(5 + BLINK.close, 5, 1, 0.5) - 0.5) < 1e-9);
+  assert.equal(blinkSlowFactor(0, false), 1);
+  assert.ok(blinkSlowFactor(1, true) > blinkSlowFactor(1, false));
+  assert.ok(blinkSlowFactor(0, true) > 1);
+});
+test('thinking eyes dart up and aside, into a reused array and only while thinking', () => {
+  const out = [0, 0];
+  assert.equal(thinkingDarts(1, false, out), out);
+  assert.deepEqual(out, [0, 0]);
+  const seen = new Set();
+  for (let t = 0; t < 8; t += 0.05) {
+    assert.equal(thinkingDarts(t, true, out), out);
+    assert.ok(Math.abs(out[0]) <= 0.065 && Math.abs(out[1]) <= 0.065, `${t} ${out}`);
+    seen.add(`${out[0].toFixed(3)}/${out[1].toFixed(3)}`);
+  }
+  assert.ok(seen.size > 5, 'it moves');
+});
 test('blinks come every 2 to 6 seconds, now and then two in a row, and shut faster than they open', () => {
   assert.equal(nextBlink(10, 0), 12); assert.ok(Math.abs(nextBlink(10, 0.88) - 16) < 1e-9);
   assert.ok(nextBlink(10, 0.95) < 10.2);                                           // a double blink
@@ -115,6 +158,66 @@ test('blinks come every 2 to 6 seconds, now and then two in a row, and shut fast
   assert.ok(BLINK.close < BLINK.open && Math.abs(BLINK.close + BLINK.open - BLINK.length) < 1e-9);
   assert.ok(blinkWeight(5 + BLINK.close / 2, 5) >= 0.5);                           // half shut halfway through closing
   for (let x = 0.001, last = 0; x < BLINK.close; x += 0.005) { const w = blinkWeight(5 + x, 5); assert.ok(w >= last); last = w; }
+});
+test('planted feet settle before they lock, then fade when something else takes over', () => {
+  let p = footPlantStep(null, { standing: true, dt: 1 / 60 });
+  assert.equal(p.w, 0);                                    // no weight shift until her feet are sure of the floor
+  assert.equal(p.wait, 0.3);
+  let frames = 0;
+  while (p.wait > 0) { p = footPlantStep(p, { standing: true, dt: 1 / 60 }); frames++; }
+  assert.ok(frames >= 17 && frames <= 20, `${frames}`);
+  p = footPlantStep(p, { standing: true, dt: 1 / 60 });
+  assert.ok(p.w > 0 && p.w < 0.3);
+  const targets = { left: 'a', right: 'b' };
+  p = { ...p, targets };
+  for (let i = 0; i < 600; i++) p = footPlantStep(p, { standing: true, dt: 1 / 60 });
+  assert.ok(p.w > 0.99 && p.w <= 1);
+  assert.equal(p.targets, targets);                       // the spots her feet are on stay with it
+  let out = p;
+  for (let i = 0; i < 600 && out; i++) out = footPlantStep(out, { standing: false, dt: 1 / 60 });
+  assert.equal(out, null);
+  assert.equal(footPlantStep(null, { standing: false, dt: 1 / 60 }), null);
+});
+test('her pelvis shifts over the leg she stands on, and drops onto it a little', () => {
+  let last = null;
+  for (let t = 0; t < 120; t += 0.05) {
+    const [x, y, z] = weightOffset(t), w = weightShift(t);
+    assert.equal(z, 0);
+    assert.ok(x >= -0.016 && x <= 0.016, `${x}`);
+    assert.ok(y <= -0.001 && y > -0.008, `${y}`);
+    if (Math.abs(w) > 0.6) assert.ok(Math.sign(x) === Math.sign(w), 'over the leg she stands on');
+    if (last != null) assert.ok(Math.abs(x - last) < 0.004, 'no jumps');
+    last = x;
+  }
+});
+test('a jump squashes the crouch, stretches the push and gives back at the landing', () => {
+  for (const dy of [0.5, -0.4]) {
+    const length = jumpLength(dy), all = [];
+    let last = null;
+    for (let t = 0; t < length; t += 1 / 60) {
+      const s = jumpSquash(t, dy);
+      assert.ok(s && s.side > 0.95 && s.side < 1.05 && s.up > 0.9 && s.up < 1.07, `${dy} ${t} ${JSON.stringify(s)}`);
+      assert.ok(Math.abs(s.side * s.side * s.up - 1) < 0.08, 'she keeps her volume');
+      if (last) assert.ok(Math.abs(s.up - last.up) < 0.05, 'no pops');
+      last = s; all.push(s);
+    }
+    assert.equal(jumpSquash(-0.01, dy), null);
+    assert.equal(jumpSquash(length, dy), null);
+    assert.ok(jumpSquash(0, dy).up > 0.999);
+    if (dy > 0) {
+      assert.ok(jumpSquash(0.25, dy).up < 0.97, 'the crouch is a squash');
+      assert.ok(all.some(s => s.up > 1.02), 'the push stretches');
+    }
+    assert.ok(jumpSquash(length - 0.4, dy).up < 0.95, 'the landing squashes');
+    assert.ok(Math.abs(jumpSquash(length - 0.01, dy).up - 1) < 0.01);
+  }
+});
+test('her feet hold her up only while she stands on the floor, with nothing carrying or moving her', () => {
+  assert.equal(feetOnFloor(), true);
+  for (const busy of ['walking', 'seated', 'perched', 'jumping', 'carried', 'hiding', 'visiting', 'atPiano',
+                      'atDesk', 'lifted', 'bobbing']) {
+    assert.equal(feetOnFloor({ [busy]: true }), false, busy);
+  }
 });
 test('she stands on one leg at a time: holds it, shifts with a little overshoot, and the other knee is loose', () => {
   let held = 0, most = 0, sides = new Set();
@@ -138,8 +241,12 @@ test('she stands on one leg at a time: holds it, shifts with a little overshoot,
   const pairs = Array.from({ length: 200 }, (_, i) => idleMotion(i * 0.31)).map(m => m.leftUpperArm[0] - m.rightUpperArm[0] * -1);
   assert.ok(Math.max(...pairs.map(Math.abs)) > 0.01);
 });
-test('the new moves: a yawn, a look at her wrist, shaking out her hands, a stretch to the side', () => {
-  for (const name of ['yawn', 'checkWrist', 'shakeOut', 'sideStretch']) assert.ok(FIDGETS.includes(name) && IDLE[name].weight > 0, name);
+test('a yawn is picked; the moves that looked weird on film (and the overhead stretches) are not', () => {
+  assert.ok(FIDGETS.includes('yawn') && IDLE.yawn.weight > 0, 'yawn');
+  for (const name of ['stretch', 'sideStretch', 'lean', 'rock', 'tugJacket', 'checkWrist', 'shakeOut',
+                      'swayHum', 'fingerFan', 'heelLift', 'brushSleeve', 'almostSneeze']) {
+    assert.equal(IDLE[name].weight, 0, name + ': disabled from autonomous idle picks');
+  }
   const yawn = gesture('yawn', 1.6);
   assert.ok(yawn.mouth > 0.7 && yawn.eyes > 0.9 && yawn.bones.head[0] < -0.05);     // mouth wide, eyes shut, head back
   assert.ok(gesture('yawn', 0.3).mouth === 0 && gesture('yawn', 3.2).mouth === 0); // not before her hand is up, nor after
@@ -175,11 +282,78 @@ test('props share the ring evenly and pass behind her', () => {
   ringPosition(0, 1, 12).forEach((n, i) => assert.ok(Math.abs(n - ringPosition(0, 1, 0)[i]) < 1e-9));   // one turn in 12 s
 });
 
+test('her fingers have their own life: cascade, drift out of step, and a spring that settles with a little overshoot', () => {
+  const l = fingerLife(3, 'left'), r = fingerLife(3, 'right');
+  assert.equal(l.length, 12);
+  for (const v of [...l, ...r]) assert.ok(Math.abs(v) < 0.25, `${v}`);
+  assert.notDeepEqual(l, r);                                            // left and right out of step
+  const sum = new Array(12).fill(0);
+  for (let t = 0; t < 40; t += 0.7) {
+    const a = fingerLife(t, 'left'), b = fingerLife(t + 1.1, 'left');
+    assert.notDeepEqual(a, b);
+    for (let k = 0; k < 12; k++) sum[k] += a[k];
+  }
+  for (let j = 0; j < 3; j++) assert.ok(sum[9 + j] > sum[j], 'the little finger curls more on average');
+  // a spring settles; it can pass the target by a few percent, but not swing like a door
+  const out = [0, 0];
+  let [x, v, top] = [0, 0, 0];
+  for (let i = 0; i < 120; i++) {
+    springStep(x, v, 1, 1 / 120, 2.2, 0.68, out);
+    [x, v] = out; top = Math.max(top, x);
+  }
+  assert.ok(top > 1.005 && top < 1.15, `overshoot ${top}`);
+  assert.ok(Math.abs(x - 1) < 0.01, `settled ${x}`);
+});
+test('hair follows the breeze but lags a quick turn, and never flings out', () => {
+  const b = [0.05, 0.03];
+  assert.deepEqual(hairSway(b, 0), b);
+  assert.ok(hairSway(b, 2)[0] < b[0]);
+  assert.ok(hairSway(b, -2)[0] > b[0]);
+  for (let v = -20; v <= 20; v += 0.5) {
+    const out = hairSway([0, 0], v);
+    assert.ok(Math.abs(out[0]) <= 0.18 && Math.abs(out[1]) <= 0.18, `${v} ${out}`);
+  }
+  const out = [9, 9];
+  assert.equal(hairSway(b, 1, out), out);
+});
+test('a hand inside the body gets pushed just outside, and a hand outside is left alone', () => {
+  const outside = capsulePush([0.3, 0, 0], [0, 0, 0], 0.15);
+  assert.deepEqual(outside, [0, 0, 0]);
+  const inside = capsulePush([0.05, 0, 0], [0, 0, 0], 0.15);
+  assert.ok(inside[0] > 0 && Math.abs(inside[1]) < 1e-12);
+  const d = Math.hypot(0.05 + inside[0], inside[1], inside[2]);
+  assert.ok(d > 0.15 && d < 0.18, `${d}`);
+  const out = [9, 9, 9];
+  assert.equal(capsulePush([0.1, 0, 0], [0, 0, 0], 0.15, out), out);
+});
+test('the skirt lags the hips and never flares out', () => {
+  assert.deepEqual(clothSway(0), [0, 0]);
+  assert.ok(clothSway(2)[0] < 0 && clothSway(-2)[0] > 0);
+  assert.ok(clothSway(0, 1, 1)[0] > 0);
+  for (const v of [-20, -2, 0, 2, 20]) {
+    const out = clothSway(v, 1, -1);
+    assert.ok(Math.abs(out[0]) <= 0.07 && out[1] >= 0 && out[1] <= 0.02);
+  }
+  const out = [9, 9];
+  assert.equal(clothSway(1, 0, 1, out), out);
+});
+test('a walk starts with a little weight shift and a breath, not a pop', () => {
+  const a = walkStart(0), b = walkStart(0.11), c = walkStart(0.3);
+  assert.deepEqual(a.bones.hips, [0, 0, 0]); assert.equal(a.lift, 0);
+  assert.ok(b.bones.hips[2] > 0 && b.bones.chest[2] < 0 && b.lift < 0);
+  assert.deepEqual(c.bones.hips, [0, 0, 0]); assert.equal(c.lift, 0);
+  const other = walkStart(0.11, -1);
+  assert.ok(other.bones.hips[2] < 0 && other.bones.chest[2] > 0);
+  const s = speechOnset(0.15), end = speechOnset(0.5);
+  assert.ok(s.bones.chest[0] < 0 && s.bones.head[0] < 0 && s.lift > 0);
+  assert.equal(end.lift, 0); assert.equal(end.bones.chest[0], 0);
+});
 test('walking, her legs swing against each other and her arms against her legs', () => {
   for (let phase = 0; phase < 2 * Math.PI; phase += 0.3) {
     const { bones, lift } = walkCycle(phase);
     assert.ok(Math.abs(bones.leftUpperLeg[0] + bones.rightUpperLeg[0]) < 1e-12);
     assert.ok(bones.leftUpperLeg[0] * bones.leftUpperArm[0] <= 0);                 // left leg forward, left arm back
+    assert.ok(bones.leftLowerLeg[0] >= 0.119 && bones.rightLowerLeg[0] >= 0.119);  // knees never lock
     assert.ok(bones.leftLowerLeg[0] >= 0 && bones.rightLowerLeg[0] >= 0);          // knees only bend one way
     assert.ok(bones.leftLowerArm[1] <= 0 && bones.rightLowerArm[1] >= 0);          // so do elbows
     assert.ok(lift >= 0 && lift < 0.02);
@@ -187,10 +361,31 @@ test('walking, her legs swing against each other and her arms against her legs',
   }
   const half = walkCycle(Math.PI / 2).bones, other = walkCycle(3 * Math.PI / 2).bones;
   assert.ok(half.leftUpperLeg[0] < -0.15 && other.leftUpperLeg[0] > 0.15);          // a real stride, both ways
+  assert.ok(Math.abs(half.leftUpperArm[0]) > 0.2);                                 // arms swing enough to read
   // her feet don't skate: a step carries a foot as far as her body moves in that step (within 15%)
   const footTravel = 2 * WALK.leg * Math.sin(Math.abs(half.leftUpperLeg[0]));
   const perStep = WALK.speed / WALK.stepsPerS;
   assert.ok(Math.abs(footTravel / perStep - 1) < 0.15, `foot ${footTravel.toFixed(3)} vs body ${perStep.toFixed(3)}`);
+});
+test('walking fades the standing sway out of the legs and keeps some breath', () => {
+  assert.equal(walkingIdleScale('leftUpperLeg', 0), 1);
+  for (const n of ['leftUpperLeg', 'leftFoot', 'hips']) assert.ok(Math.abs(walkingIdleScale(n, 1) - 0.15) < 1e-12, n);
+  assert.ok(Math.abs(walkingIdleScale('leftUpperArm', 1) - 0.45) < 1e-12);
+  assert.ok(Math.abs(walkingIdleScale('chest', 1) - 0.75) < 1e-12);
+  assert.ok(walkingIdleScale('leftLowerLeg', 0.5) > walkingIdleScale('leftLowerLeg', 1));
+  for (const n of ['leftUpperLeg', 'leftUpperArm', 'chest', 'head']) {
+    assert.ok(walkingIdleScale(n, 1) >= 0 && walkingIdleScale(n, 1) <= 1);
+  }
+});
+test('a settle step lifts, moves and lands exactly on the resting spot', () => {
+  const from = [0, 0.07, 0], to = [0.1, 0.07, 0.05];
+  assert.deepEqual(settleStep(from, to, 0), from);
+  assert.deepEqual(settleStep(from, to, 1), to);
+  const mid = settleStep(from, to, 0.5);
+  assert.ok(Math.abs(mid[0] - 0.05) < 0.01 && Math.abs(mid[2] - 0.025) < 0.01);
+  assert.ok(mid[1] > 0.09, `lift ${mid[1]}`);                  // about 3.5 cm up
+  const tiny = settleStep([0, 0.07, 0], [0.01, 0.07, 0], 0.5);
+  assert.ok(tiny[1] > 0.07 && tiny[1] < mid[1]);              // a short move lifts less
 });
 test('a stroll goes out to one side, comes back and ends where it began, facing front', () => {
   const reach = 0.2, total = strollLength(reach);
@@ -215,15 +410,18 @@ test('a stroll goes out to one side, comes back and ends where it began, facing 
   const end = stroll(total - 0.001, reach);
   assert.ok(Math.abs(end.x) < 1e-6 && Math.abs(end.yaw) < 0.01 && end.amount === 0);
 });
-test('a stroll eases into and out of each leg, and her steps follow how far she has gone', () => {
+test('a stroll eases into and out of each leg; walking, her steps follow how far she has gone, and at the start and end they run ahead (short steps)', () => {
   const reach = 0.25, total = strollLength(reach);
   const speeds = [], ratios = [];
+  const cadence = Math.PI * WALK.stepsPerS;                                            // phase per second, walking
   for (let t = 0.01; t < total; t += 0.01) {
     const [a, b] = [stroll(t - 0.01, reach), stroll(t, reach)];
     if (!a || !b) continue;
     const dx = Math.abs(b.x - a.x), dp = b.phase - a.phase;
     speeds.push(dx / 0.01);
-    if (dx > 1e-4) ratios.push(dp / dx);
+    if (!a.turnDir && !b.turnDir) assert.ok(dp >= -1e-9 && dp / 0.01 <= cadence * 1.0001, `steps never go back or faster than walking (${t.toFixed(2)})`);
+    if (b.speed > 0.999 && a.speed > 0.999) ratios.push(dp / dx);                     // steady walking
+    else if (dx > 1e-4 && !b.turnDir) assert.ok(dp / dx >= Math.PI * WALK.stepsPerS / WALK.speed * 0.999, 'ramping: steps ahead of her body');
     if (b.amount < 0.05) assert.ok(dx / 0.01 < 0.08, `sliding at ${t.toFixed(2)} while not striding`);
   }
   const accel = speeds.slice(1).map((v, i) => Math.abs(v - speeds[i]) / 0.01);
@@ -263,8 +461,8 @@ test('talking, her hands stay down by her sides: small beats, no pumping back an
 test('every fidget eases in from her pose and out again, within what a body can do', () => {
   for (const name of FIDGETS) {
     const length = GESTURES[name];
-    // the umbrella rests on her shoulder a while, and crossed ankles are a rest of their own
-    assert.ok(length >= 2 && length <= (name === 'umbrella' ? 16 : name === 'crossAnkles' ? 7.5 : name === 'ankleEase' ? 5.2 : 5), name);
+    // the umbrella rests on her shoulder a while, crossed ankles are a rest of their own, and showcase idles run up to 6 s
+    assert.ok(length >= 2 && length <= (name === 'umbrella' ? 16 : name === 'crossAnkles' ? 7.5 : 6), name);
     assert.ok(gesture(name, 0).weight === 0 && gesture(name, length - 0.001).weight < 0.01, name);
     assert.ok(gesture(name, length / 2).weight > 0.9 && gesture(name, length / 2).weight < 1.15, name);
     assert.equal(gesture(name, length), null);
@@ -286,11 +484,12 @@ test('every fidget eases in from her pose and out again, within what a body can 
   const looks = [0.8, 2.4].map(t => gesture('lookAround', t).bones.head[1]);
   assert.ok(looks[0] > 0.3 && looks[1] < -0.3);                                     // one side, then the other
 });
-test('idle she picks from many things, never the same as just before, and only what fits', () => {
+test('idle she picks from a few chosen things, never the same as just before, and only what fits', () => {
   const pick = (ctx, n = 400) => Array.from({ length: n }, (_, i) => chooseIdle(ctx, (i + 0.5) / n, ((i * 7919) % n) / n));
   const name = act => act.stroll ? 'stroll' : act.sit ? 'sit' : act.stand ? 'standUp' : act.gesture;
   const standing = new Set(pick({ recent: [], idleFor: 10 }).map(name));
-  assert.ok(standing.size >= 10, [...standing].join(' '));                          // plenty of variety
+  // chosen standing moves: full-body WuWa-style showcase idles + a few clear accents
+  assert.deepEqual([...standing].sort(), ['cozyClasp', 'daydream', 'hairPlay', 'lookAround', 'peerOver', 'quietGlance', 'smile', 'stroll', 'tailGlance', 'tuckHair'].sort());
   assert.ok(!standing.has('sit') && !standing.has('standUp'));                      // not sitting after only 10 s
   for (const n of standing) assert.ok(n === 'stroll' || FIDGETS.includes(n), n);
   assert.ok(new Set(pick({ recent: [], idleFor: 90 }).map(name)).has('sit'));       // bored: she may sit down
@@ -332,6 +531,18 @@ test('sitting down, her feet stay where they are: hips drop and move back exactl
   }
   assert.ok(sitting(99, null, 1).lift < -0.25);                                     // really down on the floor
 });
+test('a full skirt sits with legs out (no kneeling), chosen by the outfit not the file name', () => {
+  assert.equal(dressSitFor(42), true);
+  assert.equal(dressSitFor(12), false);
+  const oldPose = sitPose(1).bones.leftUpperLeg[0];
+  const dressPose = sitPose(1, undefined, true).bones.leftUpperLeg[0];
+  assert.ok(dressPose > oldPose + 0.6);                        // legs out in front, not hugged to the chest
+  assert.ok(sitPose(1, undefined, true).bones.leftLowerLeg[0] < 0.6);   // knees only a little bent: not kneeling
+  const oldSeat = sitting(99, null, 1), dressSeat = sitting(99, null, 1, true);
+  assert.notEqual(oldSeat.lift, dressSeat.lift);
+  assert.ok(dressSeat.lift < 0);                               // still down on the floor
+});
+
 test('sitting goes down smoothly, stays down, and stands up leaning forward over her feet', () => {
   assert.equal(sitting(0, null).w, 0);
   let before = 0;
@@ -361,7 +572,7 @@ test('a stroll can pause at the edge, look out and glance back before turning ro
   assert.ok(stroll(0.5, reach, 1, false).peek === 0);
 });
 test('walking she knows how fast she goes and where she will face next', () => {
-  const reach = 0.25, middle = 0.45 + (reach / WALK.speed + 0.4) / 2;          // the middle of the walk out
+  const reach = 0.25, middle = 0.45 + (reach / WALK.speed + 0.4 + 2 * 0.2) / 2;    // the middle of the walk out (0.2 s standing at each end)
   const mid = stroll(middle, reach, 1);
   assert.ok(Math.abs(mid.speed - 1) < 0.05 && Math.abs(mid.accel) < 0.1);          // cruising
   const total = strollLength(reach);
@@ -406,6 +617,12 @@ test('her mouth takes turns through the vowel shapes and is shut in silence', ()
   }
   assert.ok(leaders.size >= 4, [...leaders].join(' '));
   assert.deepEqual(visemes(1, 5), visemes(1, 1));
+});
+test('eye darts write into an array instead of making one', () => {
+  const out = [0, 0];
+  const got = saccade(1.23, out);
+  assert.equal(got, out);
+  assert.ok(Math.abs(out[0]) <= 0.06 && Math.abs(out[1]) <= 0.04);
 });
 test('her eyes make small jumps that hold for a moment', () => {
   const seen = new Set();
@@ -566,9 +783,11 @@ test('an almost-sneeze: two breaths in with a hand to her nose, a frozen beat, n
   // the elbow drops before the forearm unfolds, and the fingers open last
   assert.ok(g(2.3).weights.rightUpperArm < g(2.3).weights.rightLowerArm && g(2.3).bones.rightLowerArm[1] > 1.9, 'elbow first');
   assert.ok(g(3.0).hands.right.curl[0] < HANDS.relaxed.curl[0] && g(3.55).weight < 0.05, 'fingers open last');
-  // rare: at most every 10 minutes, whatever else she has done since
-  const picks = since => { let n = 0; for (let i = 0; i < 400; i++) n += chooseIdle({ idleFor: 60, since }, (i + 0.5) / 400, 0.3).gesture === 'almostSneeze'; return n; };
-  assert.ok(picks({}) > 0 && picks({ almostSneeze: 599 }) === 0 && picks({ almostSneeze: 601 }) > 0);
+  // disabled from autonomous idle picks so she doesn't block her face with random sneezes
+  const picks = ctx => Array.from({ length: 400 }, (_, i) => chooseIdle(ctx, (i + 0.5) / 400, 0.3).gesture);
+  assert.ok(!picks({ idleFor: 60 }).includes('almostSneeze'));
+  // its 10-minute spacing stays, for when it is turned back on
+  assert.equal(IDLE.almostSneeze.every, 600);
   // the other side is the same with the left hand; nothing jumps between frames
   const m = gesture('almostSneeze', 1.2, -1);
   assert.ok(m.bones.leftUpperArm && !m.bones.rightUpperArm && m.hands.left && !m.hands.right);
@@ -689,12 +908,14 @@ test('a trip turns, walks without skating, stays where it ends and faces front a
     const now = trip(t, leg, 1);
     assert.ok(Math.abs(now.x - last.x) <= WALK.speed * 0.01 + 1e-9, 'never faster than walking');
     assert.ok(Math.abs(now.yaw - last.yaw) < 0.06, 'her body turns smoothly');
-    // walking, her steps follow the distance (turning, she takes a step of her own on the spot)
-    if (now.speed > 0 && last.speed > 0) assert.ok(Math.abs(now.phase - last.phase - Math.PI * WALK.stepsPerS * (now.x - last.x) / WALK.speed) < 1e-9,
-                                 'steps follow the distance');
+    // walking steadily, her steps follow the distance (no skating); speeding up or slowing down they run ahead of it
+    // (short steps, never faster than her walking rhythm); turning, she takes a step of her own on the spot
+    const dp = now.phase - last.phase, follow = Math.PI * WALK.stepsPerS * (now.x - last.x) / WALK.speed;
+    if (now.speed > 0.999 && last.speed > 0.999) assert.ok(Math.abs(dp - follow) < 1e-4, 'steps follow the distance');
+    else if (now.speed > 0 && last.speed > 0) assert.ok(dp >= follow - 1e-9 && dp <= Math.PI * WALK.stepsPerS * 0.01 + 1e-9, 'steps lead while ramping');
     last = now;
   }
-  assert.ok(Math.abs(last.yaw) < 1e-3, 'facing front at the end');
+  assert.ok(Math.abs(trip(total - 1e-4, leg, 1).yaw) < 1e-3, 'facing front at the end');
   assert.equal(trip(total, leg, 1), null);
   const left = trip(total / 2, leg, -1), right = trip(total / 2, leg, 1);
   assert.equal(left.x, -right.x);
@@ -709,7 +930,7 @@ test('cutting a trip short slows her down from where she is, without a jump', ()
     const [a, b] = [trip(u, leg, 1), trip(u, cut, 1)];
     assert.ok(Math.abs(a.x - b.x) < 1e-9, `no jump in where she is (cut at ${u})`);
     assert.ok(Math.abs(a.speed - b.speed) < 1e-9, `no jump in her speed (cut at ${u})`);
-    assert.ok(tripLength(cut) - u <= 2 * 0.4 + 2 * 0.45, 'she is stopped and facing front within two seconds');
+    assert.ok(tripLength(cut) - u <= 2 * 0.4 + 2 * 0.45 + 2 * 0.2, 'she is stopped and facing front within about two seconds');
   }
   assert.equal(cutLeg(leg, 6.3), leg, 'already slowing down: unchanged');
 });
@@ -776,26 +997,39 @@ test('on a window\'s top corner she sits just in from it, when the stretch ends 
   assert.deepEqual(planPerch([{ x: 0, half: 5000, y: 240, low: 1, corners: [-1] }], 0.5, 60, 0), { dx: 0, y: 240 }, 'not on the panel');
 });
 
-test('on a corner her legs swing steadily, one forward as the other goes back; never a stiff stop', () => {
-  let peak = 0, still = 0, against = 0, n = 0;
-  for (let t = 0; t < 120; t += 0.05) {
-    const d = dangle(t, 1), l = d.leftLowerLeg[0], r = d.rightLowerLeg[0];
+test('on a corner her legs swing lazily with weighty follow-through, dreamy lulls and no robotic lockstep', () => {
+  let peak = 0, still = 0, maxFootSpeed = 0;
+  const vL = [], vR = [];
+  let prev = dangle(0, 1);
+  for (let i = 1; i <= 120 * 60; i++) {
+    const t = i / 60, d = dangle(t, 1);
+    const l = d.leftLowerLeg[0], r = d.rightLowerLeg[0];
     peak = Math.max(peak, Math.abs(l));
-    if (Math.abs(l) + Math.abs(r) > 0.1) { n++; against += l * r < 0; }
     assert.ok(Math.abs(d.spine[0]) < 0.03 && Math.abs(d.head[0]) < 0.03, 'her body only rocks a hair');
-    assert.ok(d.leftUpperLeg[0] <= 0 && d.leftUpperLeg[0] > -0.1, 'thighs lift a little, forward only');
+    assert.ok(d.leftUpperLeg[0] <= 0 && d.leftUpperLeg[0] > -0.06, 'thighs lift softly, forward only');
+    const dl = (l - prev.leftLowerLeg[0]) * 60, dr = (r - prev.rightLowerLeg[0]) * 60;
+    const dtl = (d.leftUpperLeg[0] - prev.leftUpperLeg[0]) * 60;
+    maxFootSpeed = Math.max(maxFootSpeed, Math.abs(dl) * LEG.shin + Math.abs(dtl) * (LEG.thigh + LEG.shin));
+    assert.ok(Math.abs(l - prev.leftLowerLeg[0]) < 0.025, `smooth corner swing at t=${t.toFixed(2)}`);
+    if (i % 6 === 0) { vL.push(dl); vR.push(dr); }
+    prev = d;
   }
-  assert.ok(peak > 0.3 && peak <= 0.42, `a real swing, not a kick through the window (${peak})`);
-  assert.ok(peak > 0.28, 'bigger than the idle dangle');
-  assert.ok(against / n > 0.95, 'legs alternate');
-  for (let s = 0; s < 120; s++) {                  // every second of it has a visible swing in it
+  assert.ok(peak > 0.20 && peak <= 0.26, `soft lazy corner swing (${peak.toFixed(3)})`);
+  assert.ok(peak > 0.18, 'visibly livelier than ordinary edge dangle');
+  assert.ok(maxFootSpeed < 0.24, `corner foot speed stays slow & weighty (${maxFootSpeed.toFixed(3)} m/s)`);
+  // Dreamy lulls where her legs hang still for a bit
+  for (let s = 0; s < 120; s++) {
     let most = 0;
-    for (let t = s; t < s + 1; t += 0.02) most = Math.max(most, Math.abs(dangle(t, 1).leftLowerLeg[0]));
-    if (most < 0.1) still++;
+    for (let t = s; t < s + 1; t += 0.05) most = Math.max(most, Math.abs(dangle(t, 1).leftLowerLeg[0]));
+    if (most < 0.04) still++;
   }
-  assert.equal(still, 0, `she keeps swinging (${still} seconds without)`);
-  // smooth: no jump between frames at 60 fps
-  for (let t = 0; t < 30; t += 1 / 60) assert.ok(Math.abs(dangle(t + 1 / 60, 1).leftLowerLeg[0] - dangle(t, 1).leftLowerLeg[0]) < 0.06);
+  assert.ok(still >= 5, `corner includes lazy lulls (${still} s calm)`);
+  // Two legs drift out of rigid lockstep
+  const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+  const ml = mean(vL), mr = mean(vR);
+  const corr = vL.reduce((s, x, i) => s + (x - ml) * (vR[i] - mr), 0) /
+    Math.sqrt(vL.reduce((s, x) => s + (x - ml) ** 2, 0) * vR.reduce((s, x) => s + (x - mr) ** 2, 0));
+  assert.ok(Math.abs(corr) < 0.85, `corner legs are not in robotic lockstep (corr=${corr.toFixed(3)})`);
 });
 
 test('on a window she does seated things and in time hops down; she only goes up when there is a window', () => {
@@ -869,10 +1103,10 @@ test('hiding is only chosen standing, with somewhere to hide', () => {
   assert.ok(!picks({ idleFor: 60, canHide: true, perched: true }).has('hide'));
 });
 
-test('she walks at a relaxed human pace: about half her height a second, near two steps a second', () => {
+test('she walks at a relaxed human pace: about half her height a second, 1.4-2 steps a second', () => {
   const height = 0.95;
   assert.ok(WALK.speed / height > 0.4 && WALK.speed / height < 0.7, `${WALK.speed / height} heights a second`);
-  assert.ok(WALK.stepsPerS >= 1.7 && WALK.stepsPerS <= 2.0);
+  assert.ok(WALK.stepsPerS >= 1.4 && WALK.stepsPerS <= 2.0);                   // (a slow stroll: ~1.4-1.8 steps a second)
 });
 
 test('a trip is a few seconds of walking, not the whole screen', () => {
@@ -1070,6 +1304,25 @@ test('crouching for the hop lowers her body over her feet instead of lifting her
   assert.ok(gesture('hop', 0.27).lift > 0.1);                  // still well up in the air
 });
 
+test('breath lifts the chest and then the shoulders, and hands keep their own life', () => {
+  let chestMin = 9, chestMax = -9, shoulderMin = 9, shoulderMax = -9;
+  for (let t = 0; t < 40; t += 0.02) {
+    const m = idleMotion(t);
+    chestMin = Math.min(chestMin, m.chest[0]); chestMax = Math.max(chestMax, m.chest[0]);
+    shoulderMin = Math.min(shoulderMin, m.leftShoulder[2]); shoulderMax = Math.max(shoulderMax, m.leftShoulder[2]);
+  }
+  assert.ok(chestMax - chestMin > 0.035, `chest ${chestMax - chestMin}`);
+  assert.ok(shoulderMax - shoulderMin > 0.05, `shoulders ${shoulderMax - shoulderMin}`);
+  for (let t = 0; t < 20; t += 0.1) {
+    assert.ok(Math.abs(breathAt(t, 0.15) - breathAt(t - 0.15, 0)) < 0.06, 'the shoulders trail the chest');
+  }
+  let thumbMin = 9, thumbMax = -9;
+  for (let t = 0; t < 30; t += 0.1) {
+    const th = restingHands(t).left.thumb;
+    thumbMin = Math.min(thumbMin, th); thumbMax = Math.max(thumbMax, th);
+  }
+  assert.ok(thumbMax - thumbMin > 0.04, `thumb ${thumbMax - thumbMin}`);
+});
 test('her breath, her stance and her fingers are never mechanical', () => {
   // breathing: the time between two breaths in is not always the same
   const peaks = [];
@@ -1161,6 +1414,52 @@ test('she phrases the music: building, then both hands lift off for a breath at 
   assert.ok(lefts >= 24, `left hand notes: ${lefts}`);
 });
 
+test('hand shapes and whole-body language are chosen from the state and mood, not at random', async () => {
+  const { handMeaning, handDrag, handPose, HANDS } = await import('./logic.mjs');
+  const { bodyLanguage } = await import('./presence.mjs');
+  const m = { left: null, right: null, weight: 0 };
+  handMeaning(m, { state: 'thinking' });
+  assert.equal(m.left, HANDS.fiddle); assert.equal(m.right, null);
+  handMeaning(m, { state: 'listening' });
+  assert.equal(m.left, HANDS.shy); assert.equal(m.right, HANDS.shy);
+  handMeaning(m, { mood: 'uncertain', strength: 0.8 });
+  assert.ok(m.weight > 0.3);
+  handMeaning(m, { tired: 0.8 });
+  assert.equal(m.left, HANDS.loose);
+  handMeaning(m, { state: 'speaking', beat: 0.7 });
+  assert.equal(m.right, HANDS.offer);
+  assert.equal(handDrag(0), 0); assert.equal(handDrag(6), 1); assert.equal(handDrag(3), 0.5);
+  const quiet = handPose(1), dragged = handPose(1, [], { drag: { left: 1, right: 0 } });
+  assert.ok(dragged.left.curl[0] < quiet.left.curl[0] && dragged.left.spread > quiet.left.spread);
+  assert.equal(dragged.right.curl[0], quiet.right.curl[0]);
+  const open = handPose(1, [[{ right: HANDS.open }, 1]], { clear: { right: 1, left: 0 } });
+  assert.ok(open.right.spread <= 0.06);
+  const speaking = bodyLanguage({ state: 'speaking', beat: 1 }).bones;
+  assert.ok(speaking.chest[0] > 0 && speaking.head[0] > 0 && speaking.leftShoulder[2] < 0);
+  const happy = bodyLanguage({ mood: 'amused', strength: 1 }).bones;
+  assert.ok(happy.chest[0] < 0 && happy.leftShoulder[2] > 0 && happy.rightShoulder[2] < 0);
+  const tired = bodyLanguage({ tired: 1 }).bones;
+  assert.ok(tired.chest[0] > 0 && tired.leftShoulder[2] < 0 && tired.head[0] > 0);
+  const listening = bodyLanguage({ state: 'listening', activity: 1 }).bones;
+  assert.ok(listening.head[2] > 0 && listening.neck[2] > 0);
+});
+test('hands can carry a curl for every joint, and the per-frame hand pose reuses its buffers', async () => {
+  const { handPose, mixHand } = await import('./logic.mjs');
+  const a = { curl: [1, 1, 1, 1], joints: Array.from({ length: 12 }, (_, k) => k / 10), spread: 0.2, thumb: 1 };
+  const b = { curl: [2, 2, 2, 2], spread: 0.6, thumb: 1.4 };
+  const out = mixHand(a, b, 0.5, {});
+  assert.equal(out.joints.length, 12);
+  assert.ok(Math.abs(out.joints[0] - (0 + 2) / 2) < 1e-12);             // missing joints fall back to the finger's curl
+  assert.ok(Math.abs(out.joints[1] - (0.1 + 2) / 2) < 1e-12);
+  assert.ok(Math.abs(out.spread - 0.4) < 1e-12);
+  const dst = { left: { curl: new Array(4) }, right: { curl: new Array(4) } };
+  const scratch = { left: new Array(4), right: new Array(4) };
+  assert.equal(handPose(2, [], {}, dst, scratch), dst);
+  const leftCurl = dst.left.curl;
+  assert.equal(handPose(3, [], {}, dst, scratch), dst);
+  assert.equal(dst.left.curl, leftCurl);                                 // arrays are reused, not replaced
+  assert.equal(dst.left.joints, undefined);                              // the base pose has no per-joint override
+});
 test('her hands take a shape for what she does: open to wave, a finger on her chin, closed on a handle', async () => {
   const { HANDS, handPose, restingHands, mixHand, breeze } = await import('./logic.mjs');
   const mean = h => h.curl.reduce((a, b) => a + b, 0) / 4;
@@ -1189,7 +1488,10 @@ test('her hands take a shape for what she does: open to wave, a finger on her ch
   const { swing } = walkCycle(1);
   assert.equal(swing.left, -swing.right);
   const walking = handPose(3, [], { swing });
-  assert.notEqual(Math.sign(mean(walking.left) - mean(handPose(3).left)), Math.sign(mean(walking.right) - mean(handPose(3).right)));
+  // walking, both hands stay loosely curled (never a flat open hand), the one swinging back a little more closed
+  assert.ok(mean(walking.left) > mean(handPose(3).left) && mean(walking.right) > mean(handPose(3).right));
+  const back = swing.left > 0 ? 'left' : 'right', front = back === 'left' ? 'right' : 'left';
+  assert.ok(mean(walking[back]) / mean(handPose(3)[back]) > mean(walking[front]) / mean(handPose(3)[front]));
   // gestures bring their hands, mirrored with the gesture
   assert.ok(mean(gesture('wave', 1.4).hands.right) < 0.5);
   assert.ok(mean(gesture('wave', 0.05).hands.right) > 0.9);                    // still hanging as the arm starts up
@@ -1197,13 +1499,17 @@ test('her hands take a shape for what she does: open to wave, a finger on her ch
   assert.deepEqual(gesture('yawn', 1.6, 1).hands.right, gesture('yawn', 1.6, -1).hands.left);
   assert.deepEqual(poseFor('thinking').hands, { right: HANDS.chin });
   assert.deepEqual(poseFor('idle').hands, {});
-  // the breeze on her hair is small, comes and goes, and is never the same for long
-  let most = 0, least = 1;
+  // the breeze on her hair is small, noise-based, never quite still and never the same for long
+  let most = 0, least = 1, different = 0, prev = breeze(0);
   for (let t = 0; t < 120; t += 0.25) {
-    const m = Math.hypot(...breeze(t));
+    const b = breeze(t), m = Math.hypot(...b);
     most = Math.max(most, m); least = Math.min(least, m);
+    if (Math.hypot(b[0] - prev[0], b[1] - prev[1]) > 0.002) different++;
+    prev = b;
   }
-  assert.ok(most > 0.03 && most < 0.1 && least < 0.005, `${most} ${least}`);
+  assert.ok(most > 0.03 && most < 0.1, `${most}`);
+  assert.ok(least > 0.0005 && least < 0.03, `${least}`);
+  assert.ok(different > 300, `${different}`);
 });
 
 test('her feet: flat under a bent knee, rolling as she walks, pointed in the air', () => {
@@ -1214,16 +1520,17 @@ test('her feet: flat under a bent knee, rolling as she walks, pointed in the air
       assert.ok(Math.abs(m[`${side}UpperLeg`][0] + m[`${side}LowerLeg`][0] + m[`${side}Foot`][0]) < 1e-9);
     }
   }
-  // walking: toes down just after the leg was furthest back, toes up just before it lands in front, and the two
-  // feet half a cycle apart
+  // walking: world sole pitch tilts toes down at toe-off behind her, toes up at heel strike in front, and stays level/flat in mid-stance & swing
   let down = [0, 0], up = [0, 0];
+  const worldPitch = (b, side) => b[`${side}UpperLeg`][0] + b[`${side}LowerLeg`][0] + b[`${side}Foot`][0];
   for (let ph = 0; ph < 2 * Math.PI; ph += 0.02) {
     const { bones } = walkCycle(ph);
-    if (bones.leftFoot[0] > down[1]) down = [ph, bones.leftFoot[0]];
-    if (bones.leftFoot[0] < up[1]) up = [ph, bones.leftFoot[0]];
+    const wp = worldPitch(bones, 'left');
+    if (wp > down[1]) down = [ph, wp];
+    if (wp < up[1]) up = [ph, wp];
     assert.ok(Math.abs(bones.leftFoot[0] - walkCycle(ph + Math.PI).bones.rightFoot[0]) < 1e-9);
   }
-  assert.ok(down[1] > 0.25 && down[1] < 0.45 && up[1] < -0.15 && up[1] > -0.35);
+  assert.ok(down[1] > 0.25 && down[1] < 0.45 && up[1] < -0.10 && up[1] > -0.35);   // a soft heel strike, toes up
   assert.ok(walkCycle(down[0]).bones.leftUpperLeg[0] > 0);                      // pushing off: that leg is behind her
   assert.ok(walkCycle(up[0]).bones.leftUpperLeg[0] < 0);                        // landing: it is in front
   // a hop: soles flat while she crouches, toes pointed at the top
@@ -1294,7 +1601,7 @@ test('her mouth plays the sounds she says, leans into the next one, and her head
 test('quiet idle moments mirror naturally and leave seated limbs alone', () => {
   for (const name of ['neckEase', 'quietGlance']) {
     assert.ok(FIDGETS.includes(name) && SEATED_FIDGETS.includes(name) && PERCHED_FIDGETS.includes(name));
-    assert.ok(IDLE[name].weight > 0);
+    assert.ok(name === 'neckEase' ? IDLE[name].weight === 0 : IDLE[name].weight > 0);   // (neckEase: off since 2026-11-26)
     for (let t = 0; t < GESTURES[name]; t += 1 / 60) {
       const right = gesture(name, t, 1), left = gesture(name, t, -1);
       assert.ok(Object.keys(right.bones).every(b => !/Leg|Foot|Arm|Hand/.test(b)));
@@ -1425,11 +1732,11 @@ test('speaking, her arm makes one point per thought: ready before the stressed v
   const hand = plan[0].side === 1 ? 'right' : 'left';
   const at = x => phraseGesture(plan, x).bones ?? {};
   assert.deepEqual(at(0.05), {}, 'nothing before it starts');
-  assert.ok(Math.abs(at(0.3)[hand + 'UpperArm'][0]) > Math.abs(at(0.3)[hand + 'LowerArm'][1]) / 0.9 * 0.35, 'the upper arm leads the elbow');
-  assert.ok(Math.abs(at(0.54)[hand + 'LowerArm'][1]) > Math.abs(at(1.0)[hand + 'LowerArm'][1]), 'the point, then the hold');
+  assert.ok(Math.abs(at(0.3)[hand + 'UpperArm'][0]) > Math.abs(at(0.3)[hand + 'LowerArm'][1]) / 1.0 * 0.18, 'the upper arm leads the elbow');
+  assert.ok(Math.abs(at(0.54)[hand + 'LowerArm'][1]) < Math.abs(at(1.0)[hand + 'LowerArm'][1]), 'the point (the hand dips), then the hold');
   assert.ok(Math.abs(at(1.2)[hand + 'UpperArm'][0]) > 0.15, 'held to the end of the phrase');
   const going = at(1.5);
-  assert.ok(Math.abs(going[hand + 'UpperArm'][0]) / 0.35 < Math.abs(going[hand + 'Hand'][1]) / 0.3, 'the wrist lets go last');
+  assert.ok(Math.abs(going[hand + 'UpperArm'][0]) / 0.18 < Math.abs(going[hand + 'Hand'][1]) / 0.1, 'the wrist lets go last');
   assert.deepEqual(at(1.3 + PHRASE.release + 0.01), {});
   // short phrases and stress-less ones get nothing; gestures don't crowd each other
   assert.deepEqual(phrasePlan([v(0, 0.3, 1), shut(0.3, 0.8), v(0.8, 1.0, 1)]), []);
@@ -1510,6 +1817,7 @@ test('brushing a speck off her sleeve: look, lift the arm, two strokes toward th
   assert.ok(cut.ik.weights.UpperArm < 0.6);
   // only standing: not sitting on the floor or on a window
   assert.ok(!SEATED_FIDGETS.includes('brushSleeve') && !PERCHED_FIDGETS.includes('brushSleeve'));
+  assert.equal(IDLE.brushSleeve.weight, 0);
   assert.equal(IDLE.brushSleeve.every, 480);
 });
 
@@ -1573,7 +1881,7 @@ for (const name of ['fingerFan', 'ankleEase', 'thoughtRelease']) {
     assert.ok(detailFits(name, ctx));
     for (const key of ['walk', 'sit', 'jumping', 'hide', 'visit', 'carried'])
       assert.ok(!detailFits(name, { ...ctx, [key]: true }), key);
-    assert.ok(!detailFits(name, { ...ctx, waiting: false }), 'speech, piano, duet, typing');
+    assert.ok(!detailFits(name, { ...ctx, waiting: false }), 'speech, piano, typing');
     assert.ok(!detailFits(name, name === 'ankleEase' ? {} : { perched: {} }));
     const length = GESTURES[name];
     assert.equal(gesture(name, -0.1), null);
@@ -1648,12 +1956,30 @@ test('ankle easing: swing settles, shin clears, two shrinking circles, toes sett
   for (const perched of [{ low: true }, { corner: 1 }]) assert.ok(!detailFits('ankleEase', { perched }));
 });
 
+test('lifting a heel keeps the toe down and puts her weight on the other foot', () => {
+  for (const side of [1, -1]) {
+    const foot = side === 1 ? 'left' : 'right';
+    let last = 0;
+    for (let t = 0; t < 2.5; t += 1 / 60) {
+      const a = gesture('heelLift', t, side);
+      assert.ok(a && a.heel, `${side} ${t}`);
+      assert.equal(a.heel.side, foot);
+      assert.ok(a.heel.angle >= 0 && a.heel.angle <= 0.30);
+      assert.ok(Math.abs(a.heel.plant - 0.12 * Math.sin(a.heel.angle)) < 1e-12);
+      assert.equal(a.heel.shift, -side);
+      assert.ok(Math.abs(a.heel.angle - last) < 0.02, 'no pops');
+      last = a.heel.angle;
+    }
+    assert.equal(gesture('heelLift', 2.5, side), null);
+    assert.equal(GESTURES.heelLift, 2.5);
+    assert.ok(FIDGETS.includes('heelLift') && 'heelLift' in IDLE);
+  }
+});
 test('quiet details: idle thresholds, cooldowns, posture and recent history decide the picker', () => {
   const picks = ctx => new Set(Array.from({ length: 2000 }, (_, i) => chooseIdle(ctx, i / 2000, 0.2).gesture));
-  assert.ok(picks({ idleFor: 30 }).has('fingerFan'));
-  for (const ctx of [{ idleFor: 24 }, { idleFor: 30, seated: true }, { idleFor: 30, perched: true },
-                     { idleFor: 30, recent: ['fingerFan'] }, { idleFor: 30, since: { fingerFan: 239 } }])
-    assert.ok(!picks(ctx).has('fingerFan'));
+  for (const disabled of ['fingerFan', 'lean', 'rock', 'tugJacket', 'checkWrist', 'shakeOut', 'swayHum', 'heelLift', 'brushSleeve', 'almostSneeze']) {
+    assert.ok(!picks({ idleFor: 60 }).has(disabled), `${disabled} should not be picked autonomously`);
+  }
   const edge = { perched: true, canCross: true, perchedFor: 25 };
   assert.ok(picks(edge).has('ankleEase'));
   for (const ctx of [{}, { ...edge, canCross: false }, { ...edge, perchedFor: 24 },
@@ -1803,9 +2129,10 @@ test('phrase hands open finger by finger, turn up, and close after the elbow dro
   const amount = opening.map((x, i) => (HANDS.relaxed.curl[i] - x) / (HANDS.relaxed.curl[i] - 0.12));
   assert.ok(amount.every((x, i) => !i || amount[i - 1] > x));
   const held = phraseGesture(plan, 1);
-  assert.ok(held.bones.rightUpperArm[0] < -0.3 && held.bones.rightLowerArm[1] > 0.8);
-  assert.equal(held.bones.rightHand[1], 0.3);
-  assert.ok(phraseGesture(plan, 0.49).bones.rightLowerArm[1] > 1);
+  assert.ok(held.bones.rightUpperArm[0] < -0.15 && held.bones.rightLowerArm[1] > 0.8);
+  assert.ok(held.bones.rightUpperArm[3] > 0.5 && held.bones.rightLowerArm[3] < -0.8, 'the arm turns in and the palm up');
+  assert.equal(held.bones.rightHand[1], 0.1);
+  assert.ok(phraseGesture(plan, 0.49).bones.rightLowerArm[1] < held.bones.rightLowerArm[1], 'the beat dips the hand');
   const falling = phraseGesture(plan, 2.2);
   assert.ok(falling.bones.rightUpperArm[0] > held.bones.rightUpperArm[0]);
   assert.equal(falling.bones.rightLowerArm[1], held.bones.rightLowerArm[1]);
@@ -1851,7 +2178,7 @@ test('entries lead with the upper arm before folding the elbow, on either side',
   for (const side of [1, -1]) for (let t = 0; t <= 0.4; t += 0.01) {
     const h = side === 1 ? 'right' : 'left';
     const g = phraseGesture([{ start: 0, peak: 0.4, end: 2, side }], t);
-    assert.ok(Math.abs(g.bones[h + 'UpperArm'][0]) / 0.35 + 1e-9 >= Math.abs(g.bones[h + 'LowerArm'][1]) / 0.9);
+    assert.ok(Math.abs(g.bones[h + 'UpperArm'][0]) / 0.18 + 1e-9 >= Math.abs(g.bones[h + 'LowerArm'][1]) / 1.0);
   }
 });
 
@@ -1881,4 +2208,1000 @@ test('finger fan holds a readable wider spread, then closes before the arm drops
     assert.ok(gesture('fingerFan', 3.35, side).hands[hand].spread < 0.2);
     assert.deepEqual(gesture('fingerFan', 4.75, side).hands[hand], HANDS.relaxed);
   }
+});
+
+test('in a full dress a floor sit becomes sitting on a window edge, or standing when there is none', () => {
+  assert.deepEqual(floorSitInDress(true), { perch: true });
+  assert.deepEqual(floorSitInDress(false), {});
+});
+
+test('a seat keeps its window id, so she can be sent onto one window (the companion\'s visit)', () => {
+  const seats = [{ x: -400, half: 200, y: -300, id: 7 }, { x: 300, half: 200, y: -250, id: 9 }];
+  assert.equal(planPerch(seats.filter(s => s.id === 9), 0.5, 60, 1).id, 9);
+  assert.equal(planPerch(seats.filter(s => s.id === 5), 0.5, 60, 1), null, 'no edge on that window: nothing');
+});
+
+test('turning to sit on the floor (and turning back after standing) takes a small step instead of pivoting on frozen boots', () => {
+  const duringTurn = sitting(0.22, null);
+  assert.ok(duringTurn.stepAmount > 0.2 && duringTurn.stepPhase > 0, 'steps while turning to sit');
+  assert.equal(sitting(2.5, null).stepAmount, 0, 'still once seated');
+  const turnBack = sitting(30 + 1.72, 30);
+  assert.ok(turnBack && turnBack.stepAmount > 0.2, 'steps while turning back after standing');
+});
+
+test('stroll takes a turn step instead of sliding boots on turns, and music bob bends her knees instead of pogo-lifting', () => {
+  const reach = 0.25;
+  assert.ok(stroll(0.22, reach).amount > 0.2, 'steps during opening turn');
+  assert.ok(stroll(strollLength(reach) - 0.22, reach).amount > 0.2, 'steps during closing turn');
+  const onBeat = bobMotion(0.06, 1, 120), offBeat = bobMotion(0.5, 1, 120);
+  assert.ok(onBeat.leftLowerLeg[0] > 0.1 && onBeat.lift < 0, 'knees bend and hips drop to keep boots on floor');
+  assert.equal(offBeat.leftLowerLeg[0], 0);
+  assert.equal(offBeat.lift, 0);
+  assert.ok(gesture('lean', 1.5, 1).shift > 0.015, 'lean visibly shifts her hips onto her standing leg');
+});
+
+test('perched hands stay softly curled instead of stiff flat paddles, even across expressive moods', () => {
+  for (const pair of [LEDGE_HANDS, LEDGE_KNEE_HANDS]) {
+    for (const side of ['left', 'right']) {
+      const h = pair[side];
+      assert.ok(h.curl[0] >= 0.9 && h.curl[3] > h.curl[0], `${side} curls naturally toward little finger`);
+      assert.ok(h.spread <= 0.05, `${side} fingers stay gently together, not splayed`);
+      assert.equal(h.joints?.length, 12, `${side} shapes proximal/mid/tip joints for a soft curve`);
+    }
+  }
+  const out = { left: null, right: null, weight: 0 };
+  for (const mood of ['happy', 'excited', 'sad', 'surprised', 'shy', 'angry', 'curious', 'uncertain', 'amused', 'thinking', 'focused', 'sleepy']) {
+    handMeaning(out, { state: 'idle', mood, strength: 1, perched: true });
+    for (const side of ['left', 'right']) {
+      if (!out[side]) continue;
+      assert.notEqual(out[side], HANDS.open, `${mood} must not splay perched hand open`);
+      assert.notEqual(out[side], HANDS.flat, `${mood} must not flatten perched hand`);
+      assert.ok(out[side].spread <= 0.2, `${mood} spread stays soft`);
+      assert.ok(out[side].curl[0] >= 0.75, `${mood} fingers stay softly curled`);
+    }
+  }
+});
+
+test('perched rest alternates smoothly between bracing on the ledge and resting near her knees in anatomical order', () => {
+  assert.equal(perchRest(0).pose, 'brace');
+  assert.equal(perchRest(0).value, 0);
+  // On a corner she holds brace longer while swinging her legs, still alternating over time
+  let cornerBrace = 0, edgeBrace = 0;
+  for (let t = 0; t < 120; t += 0.5) {
+    if (perchRest(t, { corner: 1 }).pose === 'brace') cornerBrace++;
+    if (perchRest(t).pose === 'brace') edgeBrace++;
+  }
+  assert.ok(cornerBrace > edgeBrace, 'corner spends more time braced than an ordinary edge');
+  // Ordinary ledge visits both rests and transitions in shoulder -> upper arm -> elbow -> wrist -> fingers order
+  const seen = new Set();
+  let sawForwardOrder = false, sawBackOrder = false, sawSideLead = false;
+  let prevBones = perchPose(1, 0, poseFor('idle'), perchRest(0)).bones;
+  for (let t = 1 / 60; t < 60; t += 1 / 60) {
+    const r = perchRest(t);
+    seen.add(r.pose);
+    if (r.shifting) {
+      const next = perchRest(t + 0.05);
+      const rising = next.value > r.value;
+      for (const side of ['left', 'right']) {
+        const s = r[side];
+        if (rising) {
+          assert.ok(s.Shoulder >= s.UpperArm - 1e-9 && s.UpperArm >= s.LowerArm - 1e-9 &&
+                    s.LowerArm >= s.Hand - 1e-9 && s.Hand >= s.fingers - 1e-9,
+                    `rising order at t=${t.toFixed(2)}`);
+          if (s.Shoulder > s.fingers + 0.15) sawForwardOrder = true;
+        } else if (next.value < r.value) {
+          assert.ok(s.Shoulder <= s.UpperArm + 1e-9 && s.UpperArm <= s.LowerArm + 1e-9 &&
+                    s.LowerArm <= s.Hand + 1e-9 && s.Hand <= s.fingers + 1e-9,
+                    `falling order at t=${t.toFixed(2)}`);
+          if (s.fingers > s.Shoulder + 0.15) sawBackOrder = true;
+        }
+      }
+      if (Math.abs(r.left.UpperArm - r.right.UpperArm) > 0.05) sawSideLead = true;
+    }
+    const bones = perchPose(1, 0, poseFor('idle'), r).bones;
+    for (const name of BONES) {
+      for (let i = 0; i < 4; i++) {
+        assert.ok(Math.abs(bones[name][i] - prevBones[name][i]) < 0.05, `${name}[${i}] continuous at t=${t.toFixed(2)}`);
+      }
+    }
+    prevBones = bones;
+  }
+  assert.ok(seen.has('brace') && seen.has('knees'), 'alternates between both rests');
+  assert.ok(sawForwardOrder && sawBackOrder, 'staggered part order both ways');
+  assert.ok(sawSideLead, 'one hand leads the other slightly');
+  assert.ok(PERCH_SHIFT_S >= 1.0);
+  // perchHands blends cleanly from ledge to kneeRest into a reused target
+  const handBuf = perchHands(0);
+  assert.deepEqual(handBuf.left.curl, LEDGE_HANDS.left.curl);
+  assert.equal(perchHands(1, handBuf), handBuf);
+  assert.deepEqual(handBuf.left.curl, LEDGE_KNEE_HANDS.left.curl);
+});
+
+test('perched hand IK yields only on the gesturing arm so fidgets and hops stay clean', () => {
+  assert.deepEqual(perchArmWeights(0, null), { left: 0, right: 0 });
+  assert.deepEqual(perchArmWeights(1, null), { left: 1, right: 1 });
+  // Head/torso/leg-only perched fidgets keep both hands anchored
+  for (const name of ['smile', 'curious', 'doze', 'crossAnkles', 'ankleEase', 'shoulderRoll', 'sigh', 'neckEase']) {
+    const w = perchArmWeights(1, gesture(name, 1.2, 1));
+    assert.deepEqual(w, { left: 1, right: 1 }, `${name} keeps both perched hands`);
+  }
+  // One-arm fidgets release ONLY the active side while the supporting hand stays anchored
+  const tuckR = perchArmWeights(1, gesture('tuckHair', 1.2, 1));
+  assert.ok(tuckR.right < 0.1 && tuckR.left === 1, `tuckHair side 1 releases right only: ${JSON.stringify(tuckR)}`);
+  const tuckL = perchArmWeights(1, gesture('tuckHair', 1.2, -1));
+  assert.ok(tuckL.left < 0.1 && tuckL.right === 1, `tuckHair side -1 releases left only: ${JSON.stringify(tuckL)}`);
+  const yawnR = perchArmWeights(1, gesture('yawn', 1.5, 1));
+  assert.ok(yawnR.right < 0.1 && yawnR.left === 1, `yawn releases right only: ${JSON.stringify(yawnR)}`);
+  const wristL = perchArmWeights(1, gesture('checkWrist', 1.2, 1));
+  assert.ok(wristL.left < 0.1 && wristL.right === 1, `checkWrist releases left only: ${JSON.stringify(wristL)}`);
+  const sneezeR = perchArmWeights(1, gesture('almostSneeze', 1.4, 1));
+  assert.ok(sneezeR.right < 0.1 && sneezeR.left === 1, `almostSneeze releases right only: ${JSON.stringify(sneezeR)}`);
+  // Two-arm gesture releases both sides
+  const thinkBoth = perchArmWeights(1, gesture('think', 1.5, 1));
+  assert.ok(thinkBoth.left < 0.1 && thinkBoth.right < 0.1, `think releases both: ${JSON.stringify(thinkBoth)}`);
+});
+
+test('a joint never turns faster than its cap and always stays a unit quaternion', async () => {
+  const { followJoint } = await import('./logic.mjs');
+  const memory = new Map(), dt = 1 / 60;
+  const short = s => [Math.sin(s) * 0.98, 0, 0, Math.cos(s) * 0.98];   // an IK blend that came out slightly short
+  followJoint(memory, 'leftUpperArm', [0, 0, 0, 1], dt, 0.3, 4.2);
+  let prev = [0, 0, 0, 1];
+  for (let i = 0; i < 20; i++) {
+    const q = followJoint(memory, 'leftUpperArm', short(0.8), dt, 0.3, 4.2);
+    assert.ok(Math.abs(Math.hypot(...q) - 1) < 1e-6, 'unit length');
+    const step = 2 * Math.acos(Math.min(1, Math.abs(q.reduce((s, c, k) => s + c * prev[k], 0))));
+    assert.ok(step <= 4.2 * dt + 1e-6, `step ${step} within the cap`);
+    prev = q;
+  }
+});
+
+test('perched edge dangle stays slow with long pauses, thigh->shin->foot follow-through, and stops cleanly when hands rest on knees', () => {
+  let maxFootSpeed = 0, stillFrames = 0, totalFrames = 0;
+  const vL = [], vR = [], shinL = [], footL = [], thighL = [];
+  let prev = dangle(0, 0);
+  for (let i = 1; i <= 120 * 60; i++) {
+    const t = i / 60, d = dangle(t, 0);
+    const dl = (d.leftLowerLeg[0] - prev.leftLowerLeg[0]) * 60;
+    const dr = (d.rightLowerLeg[0] - prev.rightLowerLeg[0]) * 60;
+    const dtl = (d.leftUpperLeg[0] - prev.leftUpperLeg[0]) * 60;
+    const fSpd = Math.max(Math.abs(dl) * LEG.shin + Math.abs(dtl) * (LEG.thigh + LEG.shin),
+                          Math.abs(dr) * LEG.shin);
+    maxFootSpeed = Math.max(maxFootSpeed, fSpd);
+    if (fSpd < 0.01) stillFrames++;
+    totalFrames++;
+    if (i % 6 === 0) {
+      vL.push(dl); vR.push(dr);
+      shinL.push(d.leftLowerLeg[0]); footL.push(d.leftFoot[0]); thighL.push(-d.leftUpperLeg[0]);
+    }
+    prev = d;
+  }
+  assert.ok(maxFootSpeed < 0.11, `edge dangle foot speed stays slow & lazy (${maxFootSpeed.toFixed(3)} m/s)`);
+  assert.ok(stillFrames / totalFrames >= 0.45, `edge dangle spends most time calmly paused (${(100 * stillFrames / totalFrames).toFixed(1)}%)`);
+  // Legs are not in lockstep
+  const mean = a => a.reduce((s, x) => s + x, 0) / a.length;
+  const ml = mean(vL), mr = mean(vR);
+  const corr = vL.reduce((s, x, i) => s + (x - ml) * (vR[i] - mr), 0) /
+    Math.sqrt(vL.reduce((s, x) => s + (x - ml) ** 2, 0) * vR.reduce((s, x) => s + (x - mr) ** 2, 0));
+  assert.ok(Math.abs(corr) < 0.65, `ordinary edge legs drift out of lockstep (corr=${corr.toFixed(3)})`);
+  // Follow-through: foot lags behind shin (positive lag cross-correlation peaks after 0)
+  const lagCorr = (a, b, lag) => {
+    let s = 0;
+    for (let i = Math.max(0, -lag); i < Math.min(a.length, b.length - lag); i++) s += a[i] * b[i + lag];
+    return s;
+  };
+  assert.ok(lagCorr(shinL, footL, 6) > lagCorr(shinL, footL, 0), 'foot trails shin');
+  assert.ok(lagCorr(thighL, shinL.map(x => -x), 3) > lagCorr(thighL, shinL.map(x => -x), -3), 'shin trails thigh');
+
+  // Hands resting near knees: legs calm smoothly BEFORE hands arrive and stay 0 throughout knee rest (edge & corner)
+  assert.equal(perchSwingCalm(0), 0);
+  assert.equal(perchSwingCalm(0.4), 1, 'legs finish calming before hands arrive on thighs');
+  assert.equal(perchSwingCalm(1), 1);
+  for (const corner of [0, 1]) {
+    for (let t = 0; t < 80; t += 0.1) {
+      const rest = perchRest(t, { corner });
+      const d = dangle(t, corner, rest);
+      if (rest.pose === 'knees' && !rest.shifting) {
+        assert.ok(Math.abs(d.leftLowerLeg[0]) < 1e-12, `no left shin swing in knees rest (corner=${corner})`);
+        assert.ok(Math.abs(d.rightLowerLeg[0]) < 1e-12, `no right shin swing in knees rest (corner=${corner})`);
+        assert.ok(Math.abs(d.leftUpperLeg[0]) < 1e-12, `no left thigh lift in knees rest (corner=${corner})`);
+        assert.ok(Math.abs(d.rightUpperLeg[0]) < 1e-12, `no right thigh lift in knees rest (corner=${corner})`);
+      }
+    }
+  }
+});
+
+test('seatedIdle breathes and shifts weight organically without moving floor legs, doze calms legs, and perched speech releases only the speaking hand', async () => {
+  const { phrasePlan, phraseGesture } = await import('./logic.mjs');
+  let chestMin = 9, chestMax = -9, spineZMin = 9, spineZMax = -9;
+  for (let t = 0; t < 45; t += 0.1) {
+    const floor = seatedIdle(t, { perched: false });
+    assert.equal(floor.leftUpperLeg, undefined, 'floor seatedIdle never slides legs');
+    assert.equal(floor.leftFoot, undefined, 'floor seatedIdle never slides feet');
+    assert.ok(floor.head[0] < 0.04, 'seatedIdle never pushes head down');
+    chestMin = Math.min(chestMin, floor.chest[0]); chestMax = Math.max(chestMax, floor.chest[0]);
+    spineZMin = Math.min(spineZMin, floor.spine[2]); spineZMax = Math.max(spineZMax, floor.spine[2]);
+    const edge = seatedIdle(t, { perched: true });
+    assert.ok(Math.abs(edge.leftFoot[0]) < 0.025 && edge.leftFoot[0] !== edge.rightFoot[0], 'perched ankles stay tiny & asymmetric');
+  }
+  assert.ok(chestMax - chestMin > 0.03, `visible seated chest breathing (${(chestMax - chestMin).toFixed(3)})`);
+  assert.ok(spineZMax - spineZMin > 0.03, `visible seated weight shifts (${(spineZMax - spineZMin).toFixed(3)})`);
+  // Dozing off perched calms dangling legs while nodding off
+  assert.ok(gesture('doze', 2.0).calm > 0.9, 'doze calms dangling legs');
+  assert.ok(gesture('doze', 4.5).calm < 0.05, 'legs resume after waking from doze');
+  // Perched speech releases only the active speaking arm and lifts it clear of thighs
+  const segs = [[0.0, 0.4, 'aa', 0.8, 1], [0.4, 1.0, 'oh', 0.7, 0]];
+  const plan = phrasePlan(segs);
+  const pg = phraseGesture(plan, 0.45, Infinity, { perched: true });
+  const activeSide = plan[0].side === 1 ? 'right' : 'left';
+  const otherSide = activeSide === 'right' ? 'left' : 'right';
+  assert.ok(pg.bones[activeSide + 'UpperArm'][0] < -0.35, 'perched speech lifts upper arm clear of hoodie/thighs');
+  const w = perchArmWeights(1, null, pg);
+  assert.ok(w[activeSide] < 0.1 && w[otherSide] === 1, `perched speech releases speaking hand only: ${JSON.stringify(w)}`);
+});
+
+test('hop lift is continuous across takeoff and landing (no > 5 cm spring-exploding jump), and carry sway pulls hair/cloth', () => {
+  let prev = 0;
+  for (let i = 1; i < 45; i++) {
+    const g = gesture('hop', i / 60);
+    if (!g) break;
+    const step = Math.abs(g.lift - prev);
+    assert.ok(step < 0.036, `hop lift step at frame ${i} (${(i / 60).toFixed(3)}s): ${step.toFixed(4)}m`);
+    prev = g.lift;
+  }
+  const h0 = hairSway([0, 0], 0, [0, 0], 0);
+  const hCarry = hairSway([0, 0], 0, [0, 0], 0.5);
+  assert.ok(hCarry[0] > h0[0] + 0.1 && Math.abs(hCarry[0]) <= 0.34);
+  const c0 = clothSway(0, 0, 0, [0, 0], 0);
+  const cCarry = clothSway(0, 0, 0, [0, 0], 0.5);
+  assert.ok(cCarry[0] > c0[0] + 0.05 && Math.abs(cCarry[0]) <= 0.22);
+});
+
+test('walkFootPose rolls heel-strike -> foot-flat -> toe-off with double support and C1-continuous lift', () => {
+  const strike = walkFootPose(Math.PI / 2 - 0.08, 'left');
+  const flat = walkFootPose(Math.PI, 'left');
+  const toeOff = walkFootPose(3 * Math.PI / 2 + 0.12, 'left');
+  const midSwing = walkFootPose(0, 'left');
+  assert.ok(strike.planted && strike.pitch < -0.10 && strike.pitch > -0.20, `soft heel strike toes up: ${strike.pitch}`);
+  assert.ok(flat.planted && Math.abs(flat.pitch) < 1e-6 && flat.ankleLift === 0, `mid-stance flat: ${flat.pitch}`);
+  assert.ok(toeOff.planted && toeOff.pitch > 0.25 && toeOff.ankleLift > 0.015, `toe-off push: ${toeOff.pitch}`);
+  assert.ok(!midSwing.planted && midSwing.ankleLift > 0.022 && midSwing.ankleLift < 0.040, `mid-swing lift skims, never marches: ${midSwing.ankleLift}`);
+  // Double-support overlap at heel strike: both boots planted briefly together
+  const dsL = walkFootPose(Math.PI / 2, 'left'), dsR = walkFootPose(Math.PI / 2, 'right');
+  assert.ok(dsL.planted && dsR.planted, 'double-support overlap at contact');
+  // Continuity of ankle lift across the entire 2π cycle
+  let prev = walkFootPose(0, 'left').ankleLift;
+  for (let i = 1; i <= 360; i++) {
+    const cur = walkFootPose((i / 360) * 2 * Math.PI, 'left').ankleLift;
+    assert.ok(Math.abs(cur - prev) < 0.005, `lift jump at step ${i}: ${Math.abs(cur - prev)}`);
+    prev = cur;
+  }
+});
+
+test('walkCycle has anatomical hip/chest counter-rotation, hip drop & sway, opposite arms with trailing elbows, and walkStart anticipation', () => {
+  // Left leg forward (phase = π/2): left hip swings forward (-y), chest counter-rotates (+y), left arm swings back (+x)
+  const contact = walkCycle(Math.PI / 2);
+  assert.ok(contact.bones.leftUpperLeg[0] < -0.2 && contact.bones.hips[1] < -0.05, 'left hip swings forward with left leg');
+  assert.ok(contact.bones.chest[1] > 0.04 && contact.bones.hips[1] * contact.bones.chest[1] < 0, 'chest counter-rotates against hips');
+  assert.ok(contact.bones.leftUpperArm[0] > 0.2 && contact.bones.rightUpperArm[0] < -0.2, 'arms swing opposite the legs');
+  assert.ok(contact.hipOffset[1] < -0.012, 'hips drop on contact so knees stay soft');
+  // Mid-stance left (phase = π): pelvis shifts left (+x) over standing foot and drops the passing right hip (+z)
+  const leftStand = walkCycle(Math.PI);
+  assert.ok(leftStand.hipOffset[0] > 0.007, `pelvis shifts over left standing foot: ${leftStand.hipOffset[0]}`);
+  assert.ok(leftStand.bones.hips[2] > 0.03 && leftStand.bones.chest[2] < -0.015, 'passing hip drops, chest counter-tilts');
+  // a light walk: she rises over the standing leg, but only by a few millimetres (a big drop and rise stomps)
+  assert.ok(leftStand.hipOffset[1] > contact.hipOffset[1] + 0.005, 'hips vault higher at mid-stance than at contact');
+  for (let ph = 0; ph < 2 * Math.PI; ph += 0.05) {
+    const y = walkCycle(ph).hipOffset[1];
+    assert.ok(y < -0.006 && y > -0.018, `light walk: low, soft hips that barely bob: ${y}`);
+  }
+  // Trailing forearm bend peaks after the upper-arm forward peak (phase = 3π/2 for left arm forward)
+  const elbowAtPeak = Math.abs(walkCycle(3 * Math.PI / 2).bones.leftLowerArm[1]);
+  const elbowAfter = Math.abs(walkCycle(3 * Math.PI / 2 + 0.6).bones.leftLowerArm[1]);
+  // (on top of her standing elbow, ~0.3 rad: calm arms, as the walk clip has them, not a runner's pumping bend)
+  assert.ok(elbowAfter > elbowAtPeak && elbowAfter > 0.15, `forearm trails upper arm: ${elbowAtPeak} -> ${elbowAfter}`);
+  // Anticipation shifts weight onto the pivot leg before the first step lifts
+  const ant = walkStart(0.12, 1);
+  assert.ok(ant.hipShift < -0.01 && ant.lift < -0.004, `walkStart anticipation shift=${ant.hipShift} lift=${ant.lift}`);
+});
+
+test('walkFeetStep keeps planted-foot slide under 1 mm/frame during cruise and steps cleanly round on turns & 180 turnarounds', () => {
+  const restFeet = { left: [0.052, 0.069, 0], right: [-0.052, 0.069, 0] };
+  const dt = 1 / 60;
+  // 1) Full trip across screen: verify planted-foot slide < 1 mm/f and stride matches travel speed
+  const leg = legLength(1.1), total = tripLength(leg, false);
+  const wf = createWalkFeet();
+  let prevPos = null, prevRoot = null, maxCruiseSlideMm = 0, cruiseFrames = 0;
+  const landXs = { left: [], right: [] };
+  const wasPlanted = { left: true, right: true };
+  for (let f = 0; f * dt < total; f++) {
+    const g = trip(f * dt, leg, 1, false);
+    if (!g) break;
+    const vx = prevRoot ? (g.x - prevRoot.x) / dt : 0;
+    const yawVel = prevRoot ? (g.yaw - prevRoot.yaw) / dt : 0;
+    const res = walkFeetStep(wf, {
+      going: g,
+      root: { x: g.x, y: 0, z: 0, yaw: g.yaw, vx, vz: 0, yawVel },
+      restFeet,
+      curFeet: prevPos ? null : { left: [...restFeet.left], right: [...restFeet.right] },
+      dt,
+    });
+    if (prevPos && g.speed > 0.85 && !g.turnDir) {
+      cruiseFrames++;
+      for (const side of ['left', 'right']) {
+        const fp = walkFootPose(g.phase, side);
+        if (fp.planted && fp.stanceU > 0.05 && fp.stanceU < 0.72) {
+          const slideMm = Math.hypot(res[side].pos[0] - prevPos[side][0], res[side].pos[2] - prevPos[side][2]) * 1000;
+          maxCruiseSlideMm = Math.max(maxCruiseSlideMm, slideMm);
+        }
+        if (fp.planted && !wasPlanted[side]) landXs[side].push(res[side].pos[0]);
+        wasPlanted[side] = fp.planted;
+      }
+      // Boots never cross laterally during straight travel (left stays at -z, right at +z when walking +x)
+      assert.ok(res.right.pos[2] - res.left.pos[2] > 0.06, `track sep ${(res.right.pos[2] - res.left.pos[2]).toFixed(3)}`);
+    }
+    prevPos = { left: [...res.left.pos], right: [...res.right.pos] };
+    prevRoot = { x: g.x, yaw: g.yaw };
+  }
+  assert.ok(cruiseFrames > 60 && maxCruiseSlideMm < 1.0, `cruise planted slide ${maxCruiseSlideMm.toFixed(3)} mm/f over ${cruiseFrames} frames`);
+  const expectedStride = 2 * WALK.speed / WALK.stepsPerS;
+  const fullStrides = [...landXs.left.slice(1).map((x, i) => x - landXs.left[i]),
+                       ...landXs.right.slice(1).map((x, i) => x - landXs.right[i])];
+  assert.ok(fullStrides.length >= 2, 'completed multiple full strides');
+  for (const s of fullStrides) assert.ok(Math.abs(s / expectedStride - 1) < 0.12, `stride ${s.toFixed(3)} vs expected ${expectedStride.toFixed(3)}`);
+
+  // 2) Stroll with 180 turnaround: during turns, one boot stays planted (< 0.5 mm/f) while the other lifts > 2.5 cm
+  const sReach = 0.25, sTotal = strollLength(sReach, false);
+  const swf = createWalkFeet();
+  prevPos = null; prevRoot = null;
+  let maxTurnLift = 0, maxPivotSlideMm = 0, maxSwitchMm = 0, turnStepsSeen = 0, prevPivot = null;
+  for (let f = 0; f * dt < sTotal; f++) {
+    const g = stroll(f * dt, sReach, 1, false);
+    if (!g) break;
+    const vx = prevRoot ? (g.x - prevRoot.x) / dt : 0;
+    const yawVel = prevRoot ? (g.yaw - prevRoot.yaw) / dt : 0;
+    const res = walkFeetStep(swf, {
+      going: g,
+      root: { x: g.x, y: 0, z: 0, yaw: g.yaw, vx, vz: 0, yawVel },
+      restFeet,
+      curFeet: prevPos ? null : { left: [...restFeet.left], right: [...restFeet.right] },
+      dt,
+    });
+    if (prevPos && g.turnDir && g.turnU > 0.10 && g.turnU < 0.90) {
+      turnStepsSeen++;
+      const lLift = res.left.pos[1] - restFeet.left[1];
+      const rLift = res.right.pos[1] - restFeet.right[1];
+      maxTurnLift = Math.max(maxTurnLift, lLift, rLift);
+      const pivot = lLift <= rLift ? 'left' : 'right';
+      const slideMm = Math.hypot(res[pivot].pos[0] - prevPos[pivot][0], res[pivot].pos[2] - prevPos[pivot][2]) * 1000;
+      if (Math.min(lLift, rLift) < 0.002 && Math.max(lLift, rLift) > 0.006) {
+        if (pivot === prevPivot) maxPivotSlideMm = Math.max(maxPivotSlideMm, slideMm);
+        else maxSwitchMm = Math.max(maxSwitchMm, slideMm);
+        prevPivot = pivot;
+      } else prevPivot = null;
+    } else prevPivot = null;
+    prevPos = { left: [...res.left.pos], right: [...res.right.pos] };
+    prevRoot = { x: g.x, yaw: g.yaw };
+  }
+  assert.ok(turnStepsSeen > 40 && maxTurnLift > 0.028, `turn boots lift cleanly: ${maxTurnLift.toFixed(3)}m`);
+  assert.ok(maxPivotSlideMm < 0.05 && maxSwitchMm < 2.0, `pivot boot stays locked during turns: held=${maxPivotSlideMm.toFixed(3)} switch=${maxSwitchMm.toFixed(3)} mm/f`);
+});
+
+test('seated/perched hands curl softly with L/R asymmetry, and floor-sit moods never splay or hook fingers', async () => {
+  const { HANDS, SIT_HANDS, SIT_DRESS_HANDS, LEDGE_HANDS, LEDGE_KNEE_HANDS, handMeaning } = await import('./logic.mjs');
+  for (const pair of [SIT_HANDS, SIT_DRESS_HANDS, LEDGE_HANDS, LEDGE_KNEE_HANDS]) {
+    assert.notDeepEqual(pair.left, pair.right, 'seated/perched hands are subtly asymmetric L vs R');
+    for (const side of ['left', 'right']) {
+      assert.ok(pair[side].curl[0] < pair[side].curl[3], 'progressive index-to-pinky curl');
+      assert.ok(pair[side].spread <= 0.25, 'never splayed');
+    }
+  }
+  const restCurls = fingerCurl(1.7);
+  assert.ok(restCurls.left.some((v, i) => Math.abs(v - restCurls.right[i]) > 0.02), 'resting fingers differ slightly L vs R');
+  const out = {};
+  for (const mood of ['happy', 'excited', 'surprised', 'sad', 'shy', 'angry', 'curious', 'uncertain', 'amused', 'thinking', 'focused', 'sleepy']) {
+    handMeaning(out, { mood, strength: 1, sitting: true });
+    assert.notEqual(out.left, HANDS.open, `floor ${mood} never splays left hand`);
+    assert.notEqual(out.right, HANDS.open, `floor ${mood} never splays right hand`);
+    assert.notEqual(out.right, HANDS.chin, `floor ${mood} never hooks chin hand`);
+  }
+  for (const mood of ['happy', 'excited', 'surprised']) {
+    handMeaning(out, { mood, strength: 1 });
+    assert.equal(out.left, HANDS.softOpen, `standing ${mood} uses relaxed softOpen`);
+    assert.equal(out.right, HANDS.softOpen, `standing ${mood} uses relaxed softOpen`);
+  }
+});
+
+test('contact gestures emit bone-measured faceIk targets, inward tuckHair palm, and palm-up curved speech arcs', async () => {
+  const { phraseGesture } = await import('./logic.mjs');
+  const th = gesture('think', 1.6, 1);
+  assert.equal(th.faceIk?.kind, 'chin');
+  assert.equal(th.faceIk?.side, 'right');
+  assert.ok(th.faceIk.weight > 0.8);
+  const yw = gesture('yawn', 1.6, 1);
+  assert.equal(yw.faceIk?.kind, 'mouth');
+  assert.ok(yw.faceIk.weight > 0.8);
+  const tk1 = gesture('tuckHair', 1.0, 1), tk2 = gesture('tuckHair', 1.6, 1);
+  assert.equal(tk1.faceIk?.kind, 'temple');
+  assert.ok(tk2.faceIk.sweep > tk1.faceIk.sweep, 'tuckHair sweeps back past the ear');
+  assert.ok(tk1.bones.rightLowerArm[3] < -0.8, 'tuckHair turns palm inward toward temple instead of facing camera');
+  // Speaking gestures supinate the forearm palm-up and open fingers progressively (standing and perched)
+  const plan = [{ start: 0.2, peak: 0.5, end: 1.3, side: 1 }];
+  for (const perched of [false, true]) {
+    const g = phraseGesture(plan, 0.7, Infinity, { perched });
+    assert.ok(g.bones.rightLowerArm[3] < -1.2, `perched=${perched} supinates forearm palm-up`);
+    assert.ok(g.hands.right.curl[0] < g.hands.right.curl[3], `perched=${perched} keeps progressive finger curl`);
+  }
+  // Turn-start head anticipation eases from zero instead of snapping on frame 1
+  assert.ok(Math.abs(trip(0.01, 1.5, 1, false).ahead) < 0.05, 'trip turn-start ahead eases smoothly from 0');
+  assert.ok(Math.abs(stroll(0.01, 0.3, 1, false).ahead) < 0.05, 'stroll turn-start ahead eases smoothly from 0');
+});
+
+test('round 7 craft: nose faceIk, arm-exit hip clearance arc, airborne jump balance, asymmetric states/carry/peek', async () => {
+  const { jump, perchPose } = await import('./logic.mjs');
+  // almostSneeze uses shared bone-measured nose IK
+  const snz = gesture('almostSneeze', 1.4, 1);
+  assert.equal(snz.faceIk?.kind, 'nose');
+  assert.equal(snz.faceIk?.side, 'right');
+  assert.ok(snz.faceIk.weight > 0.8);
+  // ARM_EXITS adds an outward upper-arm clearance arc while elbow stays bent (0 at start and end)
+  for (const [name, exitStart, dur, bone] of [
+    ['tuckHair', 1.75, 1.2, 'rightUpperArm'], ['yawn', 2.45, 1.05, 'rightUpperArm'], ['checkWrist', 2.6, 0.8, 'leftUpperArm'],
+  ]) {
+    const mid = gesture(name, exitStart + dur * 0.55, 1);
+    const outSign = bone.startsWith('left') ? 1 : -1;   // REST is -1.26 left / +1.26 right, so +left / -right abducts outward
+    assert.ok(mid.adds?.[bone]?.[2] * outSign > 0.05, `${name} clears hip outward mid-release`);
+    const done = gesture(name, exitStart + dur - 0.001, 1);
+    assert.ok(Math.abs(done?.adds?.[bone]?.[2] || 0) < 0.01, `${name} release arc returns cleanly to 0`);
+  }
+  const brshRel = gesture('brushSleeve', 2.6, 1);
+  assert.ok(brshRel.adds?.rightUpperArm?.[2] < -0.05, 'brushSleeve IK release clears right thigh outward');
+  // Jump emits airborne balance weight mid-flight and 0 once landed (leaving locked LEDGE untouched)
+  const midJump = jump(0.60, 0.55);
+  assert.ok(midJump.air > 0.4, 'jump up has airborne balance weight');
+  const landed = jump(0.34 + 0.52 + 0.22 * Math.sqrt(0.55) + 0.1, 0.55);
+  assert.equal(landed.air, 0, 'landed jump returns air=0 so LEDGE stays untouched');
+  assert.deepEqual(perchPose(1, 0, poseFor('idle'), null, 0).bones, perchPose(1, 0, poseFor('idle'), null).bones);
+  // Standing states, carryPose, hop, and peekOut break mirror symmetry and peekOut clears thighs
+  for (const st of ['listening', 'speaking']) {
+    const p = poseFor(st).bones;
+    assert.ok(Math.abs(p.leftUpperArm[0] - p.rightUpperArm[0]) + Math.abs(p.leftLowerArm[1] + p.rightLowerArm[1]) > 0.05, `${st} arms are asymmetric`);
+  }
+  const cp = carryPose(1, 0.15);
+  assert.ok(Math.abs(cp.leftLowerArm[1] + cp.rightLowerArm[1]) > 0.05, 'carry arms bend asymmetrically');
+  const pk = peekOut(1.5, 1, 0.2);
+  assert.ok(pk.bones.leftUpperArm[2] > 0.1 && pk.bones.rightUpperArm[2] < -0.1, 'peekOut clears both arms from tilted thighs');
+  const hp = gesture('hop', 0.30, 1).bones;
+  assert.ok(Math.abs(hp.leftLowerArm[1] + hp.rightLowerArm[1]) > 0.05, 'hop mid-air arms are asymmetric');
+});
+
+test('anime home gestures swayHum and tailGlance stay smooth, bounded, and mirror cleanly', () => {
+  for (const name of ['swayHum', 'tailGlance', 'hairPlay', 'cozyClasp', 'daydream']) {
+    const length = GESTURES[name];
+    assert.ok(FIDGETS.includes(name) && (name === 'swayHum' ? IDLE[name].weight === 0 : IDLE[name].weight > 0), name);
+    assert.equal(gesture(name, length), null);
+    for (const hz of [30, 60, 144]) {
+      for (let t = 0; t < length - 1 / hz; t += 1 / hz) {
+        const a = gesture(name, t, 1), b = gesture(name, t + 1 / hz, 1);
+        assert.ok(Math.abs(a.weight - b.weight) < 0.2, `${name} smooth weight at ${t}`);
+        for (const [bone, vals] of Object.entries(a.bones)) {
+          const four = [0, 1, 2, 3].map(i => vals[i] || 0);
+          assert.deepEqual(withinLimits(bone, four), four, `${name} ${bone}`);
+          if (hz === 60 && b.bones[bone]) {
+            for (let i = 0; i < 4; i++) {
+              assert.ok(Math.abs((b.bones[bone][i] || 0) - four[i]) < 0.08, `${name} ${bone}[${i}] step at ${t}`);
+            }
+          }
+        }
+      }
+    }
+    const midL = gesture(name, length * 0.55, 1);
+    const midR = gesture(name, length * 0.55, -1);
+    assert.ok((midL.face.happy || 0) > 0.2, `${name} smiles`);
+    assert.ok(Math.abs(midL.bones.head[1] + midR.bones.head[1]) < 1e-9, `${name} mirrors head yaw`);
+  }
+  const picks = new Set(Array.from({ length: 1000 }, (_, i) => chooseIdle({ idleFor: 20 }, i / 1000, 0.3).gesture));
+  for (const name of ['hairPlay', 'cozyClasp', 'daydream', 'tailGlance']) assert.ok(picks.has(name), `chooseIdle picks ${name}`);
+});
+
+test('pushBook gesture stays bounded, continuous, and mirrors left/right', () => {
+  const length = GESTURES.pushBook;
+  assert.ok(FIDGETS.includes('pushBook') && IDLE.pushBook.weight === 0);
+  assert.equal(gesture('pushBook', length), null);
+  for (const hz of [30, 60, 144]) {
+    for (let t = 0; t < length - 1 / hz; t += 1 / hz) {
+      const a = gesture('pushBook', t, 1), b = gesture('pushBook', t + 1 / hz, 1);
+      assert.ok(Math.abs(a.weight - b.weight) < 0.2, `pushBook smooth weight at ${t}`);
+      for (const [bone, vals] of Object.entries(a.bones)) {
+        const four = [0, 1, 2, 3].map(i => vals[i] || 0);
+        assert.deepEqual(withinLimits(bone, four), four, `pushBook ${bone}`);
+      }
+    }
+  }
+  const midL = gesture('pushBook', length * 0.5, 1);
+  const midR = gesture('pushBook', length * 0.5, -1);
+  assert.ok(Math.abs(midL.bones.spine[1] + midR.bones.spine[1]) < 1e-9, 'pushBook mirrors spine yaw');
+});
+
+test('walkCycle compensates shin pitch for flat stance soles & swing floor clearance and cushions knees', () => {
+  const midStance = walkCycle(Math.PI).bones;
+  const worldSoleMidStance = midStance.leftUpperLeg[0] + midStance.leftLowerLeg[0] + midStance.leftFoot[0];
+  assert.ok(Math.abs(worldSoleMidStance) < 0.03, `mid-stance sole stays flat: ${worldSoleMidStance}`);
+
+  const midSwing = walkCycle(0).bones;
+  const worldSoleMidSwing = midSwing.leftUpperLeg[0] + midSwing.leftLowerLeg[0] + midSwing.leftFoot[0];
+  assert.ok(Math.abs(worldSoleMidSwing) < 0.08, `mid-swing sole clears floor level: ${worldSoleMidSwing}`);
+
+  // Stance loading response bends knee softly right after heel strike before straightening toward mid-stance
+  const loading = walkCycle(Math.PI / 2 + 0.45).bones.leftLowerLeg[0];
+  assert.ok(loading > 0.16 && loading < 0.30, `loading response knee cushion: ${loading}`);
+
+  // Richard Williams timing: Down (~π/2 + 0.41) is lower than Contact (π/2), Up (~π + 0.41) is highest,
+  // and left shoulder counter-rotates backward (+y) when left leg steps forward
+  const contact = walkCycle(Math.PI / 2), down = walkCycle(Math.PI / 2 + 0.41), up = walkCycle(Math.PI + 0.41);
+  assert.ok(down.hipOffset[1] < contact.hipOffset[1], 'hips drop lowest at Down pose after Contact');
+  assert.ok(up.hipOffset[1] > down.hipOffset[1] + 0.008 && up.hipOffset[1] > walkCycle(Math.PI).hipOffset[1], 'hips peak at Up push-off');
+  assert.ok(contact.bones.leftShoulder[1] > 0, 'left shoulder counter-rotates backward with left arm');
+});
+
+test('walking keeps relaxed bent elbows, tucked arm carriage, forward torso poise and un-splayed hands', async () => {
+  const { handPose } = await import('./logic.mjs');
+  for (let ph = 0; ph < 2 * Math.PI; ph += 0.2) {
+    const { bones } = walkCycle(ph);
+    // never straight: a little more than her standing elbow (~0.3 rad) all the way round
+    assert.ok(Math.abs(bones.leftLowerArm[1]) >= 0.05 && Math.abs(bones.rightLowerArm[1]) >= 0.07, `soft elbow at phase ${ph.toFixed(2)}`);
+    assert.ok(Math.abs(bones.leftLowerArm[1]) <= 0.25 && Math.abs(bones.rightLowerArm[1]) <= 0.25, `calm, not pumping, at phase ${ph.toFixed(2)}`);
+    assert.ok(bones.spine[0] > 0.03, `forward torso lean at phase ${ph.toFixed(2)}`);
+  }
+  const restHand = handPose(1.0);
+  const walkHand = handPose(1.0, [], { swing: walkCycle(Math.PI / 2).swing });
+  assert.ok(walkHand.left.spread < restHand.left.spread, 'walking tightens finger spread instead of splaying flat');
+
+  const wf = createWalkFeet(), leg = legLength(0.8), total = tripLength(leg, false);
+  const restFeet = { left: [0.052, 0.069, 0], right: [-0.052, 0.069, 0] };
+  let prevRoot = null, maxPassingDrop = -1;
+  for (let f = 0; f * (1 / 60) < total; f++) {
+    const g = trip(f / 60, leg, 1, false);
+    if (!g) break;
+    const vx = prevRoot ? (g.x - prevRoot.x) * 60 : 0, yawVel = prevRoot ? (g.yaw - prevRoot.yaw) * 60 : 0;
+    const res = walkFeetStep(wf, {
+      going: g,
+      root: { x: g.x, y: 0, z: 0, yaw: g.yaw, vx, vz: 0, yawVel },
+      restFeet,
+      curFeet: f === 0 ? { left: [...restFeet.left], right: [...restFeet.right] } : null,
+      dt: 1 / 60,
+    });
+    const m = g.phase % Math.PI;
+    if (g.speed > 0.9 && !g.turnDir && (m < 0.2 || m > Math.PI - 0.2)) {
+      maxPassingDrop = Math.max(maxPassingDrop, Math.abs(res.hipDrop));
+      assert.ok(res.hipDrop > -0.013, `mid-stance stays tall without crouch: ${res.hipDrop.toFixed(4)}`);
+    }
+    prevRoot = { x: g.x, yaw: g.yaw };
+  }
+  assert.ok(maxPassingDrop >= 0, 'observed mid-stance passing frames');
+});
+
+test('anime desktop vignettes (pushWindow, pokeIcon, peerOver) have distinct beats and stay smooth', () => {
+  for (const name of ['pushWindow', 'pokeIcon', 'peerOver']) {
+    const length = GESTURES[name];
+    assert.ok(FIDGETS.includes(name), `${name} in FIDGETS`);
+    assert.equal(gesture(name, length), null);
+    for (let t = 0; t < length - 1 / 60; t += 1 / 60) {
+      const a = gesture(name, t, 1), b = gesture(name, t + 1 / 60, 1);
+      assert.ok(Math.abs(a.weight - b.weight) < 0.2, `${name} smooth weight at ${t}`);
+      for (const [bone, vals] of Object.entries(a.bones)) {
+        const four = [0, 1, 2, 3].map(i => vals[i] || 0);
+        assert.deepEqual(withinLimits(bone, four), four, `${name} ${bone}`);
+      }
+    }
+  }
+  assert.ok(PERCHED_FIDGETS.includes('peerOver'));
+  // beats, in order (timed against DESKTOP_BEATS, when the real window / icon moves)
+  const F = DESKTOP_BEATS.pushWindow.fire, P = DESKTOP_BEATS.pokeIcon.fire;
+  assert.ok((gesture('pushWindow', 0.30, 1).face?.focused || 0) > 0.4, 'sizes the window up');
+  assert.ok((gesture('pushWindow', F - 0.15, 1).face?.effort || 0) > 0.7, 'strains just before it gives');
+  assert.ok((gesture('pushWindow', F + 0.20, 1).face?.shock || 0) > 0.7, 'surprised when it gives');
+  assert.ok((gesture('pushWindow', 3.45, 1).face?.happy || 0) > 0.6, 'proud after');
+  assert.ok((gesture('pokeIcon', 0.80, 1).face?.curious || 0) > 0.6);
+  assert.ok((gesture('pokeIcon', P + 0.25, 1).face?.surprised || 0) > 0.5);
+  assert.ok((gesture('pokeIcon', 3.0, 1).face?.happy || 0) > 0.6);
+  // she lurches past the push when the window gives, then catches herself: the spine overshoots and comes back
+  const spineX = tt => gesture('pushWindow', tt, 1).bones.spine[0];
+  assert.ok(spineX(F + 0.30) > spineX(F - 0.05) + 0.03 && spineX(F + 0.30) > spineX(F + 0.90));
+  // overlapping action: the head arrives after the hips (it is still catching up when the hips have settled)
+  const lag = (bone, tt) => gesture('pushWindow', tt, 1).bones[bone][1];
+  assert.ok(lag('head', 0.30) / 0.10 < lag('hips', 0.30) / 0.54 - 0.03, 'head trails the hips into the turn');
+  // pushing, her palms stand upright against the window (wrists bent back), not flat like holding a tray
+  const pressing = gesture('pushWindow', 1.45, 1).bones;
+  assert.ok(pressing.leftHand[2] > 0.6 && pressing.rightHand[2] < -0.6 && pressing.leftHand[1] < -0.4 && pressing.rightHand[1] > 0.4);
+  // the first tap is a small test, the second one the real poke: the arm reaches further on the second
+  const reachX = tt => gesture('pokeIcon', tt, 1).bones.leftUpperArm[0];
+  assert.ok(reachX(P) < reachX(1.26) - 0.05);
+  // no snapping: under 0.08 rad a frame at 60 fps (4.8 rad/s) everywhere in the three gestures
+  for (const name of ['pushWindow', 'pokeIcon', 'peerOver'])
+    for (let tt = 0; tt < GESTURES[name] - 1 / 60; tt += 1 / 60) {
+      const a = gesture(name, tt, 1), b = gesture(name, tt + 1 / 60, 1);
+      for (const [bone, v] of Object.entries(a.bones))
+        for (let i = 0; i < 3; i++) {
+          const d = Math.abs((v[i] || 0) - (b.bones[bone]?.[i] || 0)) * 60;
+          // a startle (the window giving, the icon jumping) may flick faster, only right after it
+          const fire = DESKTOP_BEATS[name]?.fire, startle = fire != null && tt >= fire && tt < fire + 0.4;
+          assert.ok(d < (startle ? 6 : 4.8), `${name} ${bone}[${i}] at ${tt.toFixed(2)}: ${d.toFixed(2)} rad/s`);
+        }
+    }
+
+  const peer = gesture('peerOver', 1.5, 1);
+  assert.ok(peer.bones.spine[0] > 0.14 && peer.bones.leftLowerArm[1] < -0.9);
+});
+
+test('stride warping keeps a walk clip\'s planted foot still when its stride is longer than hers', async () => {
+  const { strideWarp, strideScale, WALK } = await import('./logic.mjs');
+  const step = WALK.speed / WALK.stepsPerS;
+  // a clip with 30 cm steps: its stance foot slides back under the hips 30 cm per step while she moves ~22 cm
+  const k = strideScale(0.30);
+  assert.ok(Math.abs(k - step / 0.30) < 1e-9);
+  const dir = [-1, 0];                       // travelling toward -x
+  let hipsX = 0, worldFootAt = null;
+  for (let u = 0; u <= 1.0001; u += 0.1) {
+    hipsX = -step * u;                       // she travels one step
+    const clipFoot = [hipsX - 0.15 + 0.30 * u, 0.06, 0.05];    // in the clip the foot moves back (+x) 30 cm relative to her
+    const got = strideWarp(clipFoot, [hipsX, 0.5, 0], dir, k, 0.069);
+    worldFootAt ??= got[0];
+    assert.ok(Math.abs(got[0] - worldFootAt) < 1e-9, 'planted foot does not slide');
+    assert.equal(got[1], 0.069, 'never below her ankle height');
+    assert.equal(got[2], 0.05, 'sideways left as the clip has it');
+  }
+  // facing a little off the line she walks (her body 72°, the walk along x): the clip's stride, along her facing, is
+  // laid along the walk, so her feet never swing across it (they crossed); each foot stays on its own side
+  const yaw = 1.25, facing = [Math.sin(yaw), Math.cos(yaw)], walkDir = [1, 0];
+  for (const fwd of [-0.15, -0.05, 0.05, 0.15]) {
+    const lat = 0.04;                                        // the clip's left foot, 4 cm to her left
+    const foot = [fwd * facing[0] + lat * facing[1], 0.07, fwd * facing[1] - lat * facing[0]];
+    const got = strideWarp(foot, [0, 0.5, 0], walkDir, 0.6, 0.069, undefined, facing, 'left');
+    assert.ok(Math.abs(got[0] - 0.6 * fwd) < 1e-9 && Math.abs(got[2] + lat) < 1e-9, `on the walk line, own side: ${got}`);
+  }
+  const crossed = strideWarp([0, 0.07, 0.01], [0, 0.5, 0], [0, 1], 1, 0, undefined, [0, 1], 'left');
+  assert.ok(crossed[0] >= 0.03 - 1e-9, 'a foot drifting over the middle is kept on its own side');
+  const lifted = strideWarp([0, 0.17, 0], [0, 0.5, 0], [1, 0], 0.6, 0.07, undefined, [1, 0], null, 0.03, 0.6);
+  assert.ok(Math.abs(lifted[1] - (0.07 + 0.6 * 0.10)) < 1e-9, 'a shorter step lifts the foot less');
+  assert.equal(strideScale(0), 1);
+  assert.ok(strideScale(10) >= 0.5 && strideScale(0.05) <= 1.5);
+});
+
+test('foot locking: a landed foot stays put until its heel lifts, then eases back to the clip without a pop', async () => {
+  const { footLockStep } = await import('./logic.mjs');
+  const st = { locked: false }, floor = 0.069, dt = 1 / 60;
+  const swing = footLockStep(st, [0.30, floor + 0.05, 0], floor, dt);
+  assert.deepEqual(swing, [0.30, floor + 0.05, 0]);              // in the air: the clip's own path
+  footLockStep(st, [0.20, floor + 0.002, 0], floor, dt);         // arriving fast: not down yet
+  const land = footLockStep(st, [0.20, floor + 0.002, 0], floor, dt);   // still: landed
+  assert.ok(st.locked && land[0] === 0.20);
+  let prev = land;
+  for (let i = 0; i < 20; i++) {                                 // the clip's foot slides 4 mm a frame: held still
+    const got = footLockStep(st, [0.20 - 0.004 * i, floor + 0.003, 0], floor, dt);
+    assert.equal(got[0], 0.20);
+    prev = got;
+  }
+  // the heel lifts: it eases from where it was planted to the clip (moved on 8 cm), no jump in one frame
+  let steps = 0, last = 0.20;
+  for (let i = 0; i < 20; i++) {
+    const got = footLockStep(st, [0.12, floor + 0.02 + 0.004 * i, 0], floor, dt);
+    assert.ok(Math.abs(got[0] - last) < 0.02, `no pop: ${got[0]}`);
+    last = got[0]; steps++;
+  }
+  assert.ok(Math.abs(last - 0.12) < 1e-9, 'back on the clip after the release');
+  // held, the heel may still come up (only where the foot stands is pinned)
+  const heel = { locked: false };
+  footLockStep(heel, [0.2, floor, 0], floor, dt);
+  assert.equal(footLockStep(heel, [0.18, floor + 0.02, 0], floor, dt)[1], floor + 0.02);
+  assert.equal(footLockStep(heel, [0.17, floor + 0.02, 0], floor, dt)[0], 0.2);
+  // a held foot left further behind than her leg reaches lets go (a walk starting with it under her)
+  const start = { locked: false };
+  footLockStep(start, [0, floor, 0], floor, dt, { hips: [0, 0] });
+  assert.ok(start.locked);
+  footLockStep(start, [-0.1, floor, 0], floor, dt, { hips: [-0.30, 0] });
+  assert.ok(!start.locked, 'released by distance');
+  footLockStep(start, [-0.1, floor, 0], floor, dt, { hips: [-0.31, 0] });
+  assert.ok(!start.locked, 'and not caught again until that foot has lifted');
+  // skimming the floor at the end of a swing (still moving fast) isn't landing; it locks once it has slowed
+  const skim = { locked: false };
+  footLockStep(skim, [-0.025, floor + 0.02, 0], floor, dt);        // coming down out of the swing
+  footLockStep(skim, [0.00, floor + 0.002, 0], floor, dt);
+  footLockStep(skim, [0.025, floor + 0.002, 0], floor, dt);         // 1.5 m/s along the floor
+  assert.ok(!skim.locked, 'not caught mid-swing');
+  footLockStep(skim, [0.027, floor + 0.001, 0], floor, dt);         // slowed to 0.12 m/s: down
+  assert.ok(skim.locked);
+  // hysteresis: hovering between touch-down and lift-off doesn't re-lock
+  assert.equal(st.locked, false);
+  footLockStep(st, [0.1, floor + 0.009, 0], floor, dt);
+  assert.equal(st.locked, false);
+});
+
+test('a foot out of reach comes up on its heel instead of being dragged', async () => {
+  const { reachableAnkle } = await import('./logic.mjs');
+  const hip = [0, 0.45, 0];
+  assert.deepEqual(reachableAnkle([0.1, 0.07, 0], hip, 0.43), [0.1, 0.07, 0]);          // in reach: untouched
+  const far = reachableAnkle([0.25, 0.07, 0], hip, 0.43);
+  assert.equal(far[0], 0.25);                                                             // stays where it stands
+  assert.ok(far[1] > 0.07 && Math.abs(Math.hypot(0.25, far[1] - 0.45) - 0.43) < 1e-9);  // raised just enough
+});
+
+test('she turns only standing: still for a moment after turning to walk off, and stopped before she turns back', async () => {
+  const { trip, tripLength, planTrip } = await import('./logic.mjs');
+  const leg = planTrip({ left: 0, right: 2 }, 0.5, 0.9).leg, total = tripLength(leg);
+  const turnEnd = 0.45, walkEnd = 0.45 + leg;
+  for (const t of [turnEnd + 0.02, turnEnd + 0.1, turnEnd + 0.18, walkEnd - 0.18, walkEnd - 0.1, walkEnd - 0.02]) {
+    const a = trip(t, leg, 1), b = trip(t + 0.01, leg, 1);
+    assert.equal(a.turnDir, 0, `not turning at ${t}`);
+    assert.ok(a.speed === 0 && Math.abs(b.x - a.x) < 1e-12 && Math.abs(b.phase - a.phase) < 1e-12, `standing still at ${t}`);
+  }
+  assert.ok(trip(turnEnd + 0.5, leg, 1).speed > 0, 'then she walks');
+  assert.ok(total > walkEnd);
+});
+
+import { POCKET, pocketWanted } from './logic.mjs';
+test('standing still in her hoodie, her hands go in its pocket; talking, thinking or a clear mood takes them out', () => {
+  const at = ctx => pocketWanted({ standing: true, hoodie: true, state: 'idle', ...ctx });
+  assert.deepEqual(at({}), { left: 1, right: 1 });
+  assert.deepEqual(at({ state: 'listening' }), { left: 1, right: 1 });
+  for (const state of ['speaking', 'thinking']) assert.deepEqual(at({ state }), { left: 0, right: 0 }, state);
+  assert.deepEqual(at({ standing: false }), { left: 0, right: 0 });
+  assert.deepEqual(at({ hoodie: false }), { left: 0, right: 0 });              // a dress has no pocket
+  assert.deepEqual(at({ moodArms: 0.8 }), { left: 0, right: 0 });              // a clear mood arm pose wins
+  assert.deepEqual(at({ moodArms: 0.25 }), { left: 1, right: 1 });             // a faint one gives way
+  for (const doing of POCKET.keep) assert.deepEqual(at({ doing }), { left: 1, right: 1 }, doing);
+  // a one-hand move takes out only the hand it uses (side 1: her right), the other stays in
+  assert.deepEqual(at({ doing: 'tuckHair', side: 1 }), { left: 1, right: 0 });
+  assert.deepEqual(at({ doing: 'yawn', side: -1 }), { left: 0, right: 1 });
+  assert.deepEqual(at({ doing: 'stroll' }), { left: 0, right: 0 });
+  // every move she still picks by herself either keeps her hands in, says which one it needs, or is a full-body showcase idle that takes both out
+  const fullBody = new Set(['hairPlay', 'cozyClasp', 'daydream', 'tailGlance']);
+  for (const name of fullBody) assert.deepEqual(at({ doing: name }), { left: 0, right: 0 }, name);
+  for (const name of FIDGETS) if (IDLE[name]?.weight > 0 && GESTURES[name] && !['peerOver', 'showCard', 'umbrella', 'crossAnkles', 'ankleEase'].includes(name) && !fullBody.has(name))
+    assert.ok(POCKET.keep.has(name) || POCKET.oneHand.has(name), name);
+});
+
+test('sculpted anime hand presets have 12-joint progressive curves and wave flutters joints', async () => {
+  const { HANDS } = await import('./logic.mjs');
+  for (const key of ['relaxed', 'open', 'softOpen', 'offer', 'shy', 'laced', 'hairGrace']) {
+    const h = HANDS[key];
+    assert.ok(Array.isArray(h.joints) && h.joints.length === 12, `${key} has 12 joints`);
+    assert.ok(h.joints.every(Number.isFinite), `${key} joints are finite`);
+    // middle-joint curl progresses from index toward pinky (natural anime S-curve)
+    assert.ok(h.joints[10] > h.joints[1], `${key} pinky mid-joint curls more than index`);
+  }
+  const w1 = gesture('wave', 1.1).hands.right, w2 = gesture('wave', 1.4).hands.right;
+  assert.ok(Array.isArray(w1.joints) && w1.joints.length === 12);
+  assert.ok(w1.joints.some((v, i) => Math.abs(v - w2.joints[i]) > 0.05), 'wave joints flutter across beats');
+});
+
+test('arms and wrists follow proximal-to-distal cascade with lift drag and forearm roll', async () => {
+  const { LOOSE, phraseGesture } = await import('./logic.mjs');
+  // True proximal-to-distal spring cascade: upper arm fastest, forearm trails, wrist trails most
+  assert.ok(LOOSE.leftUpperArm[0] > LOOSE.leftLowerArm[0] && LOOSE.leftLowerArm[0] > LOOSE.leftHand[0]);
+  assert.ok(LOOSE.rightUpperArm[0] > LOOSE.rightLowerArm[0] && LOOSE.rightLowerArm[0] > LOOSE.rightHand[0]);
+  // Daydream bends its elbow early during lift (never a stiff plank) and drags the wrist softly
+  const lift = gesture('daydream', 0.80, 1).bones;
+  assert.ok(lift.leftLowerArm[1] < -0.65, 'daydream elbow bends early on lift');
+  assert.ok(lift.leftHand[0] > 0.05, 'daydream wrist drags softly during lift');
+  // Speaking phrase gesture includes wrist lift drag and supporting shoulder counter-poise
+  const plan = [{ start: 0.2, peak: 0.45, end: 1.2, side: 1 }];
+  const rising = phraseGesture(plan, 0.32).bones;
+  assert.ok(rising.rightHand[0] > 0.05, 'speaking wrist drags on lift');
+  assert.ok(rising.leftShoulder && rising.leftShoulder[2] !== 0, 'supporting shoulder balances speaking arm');
+});
+
+test('torso breathing, talking neck anticipation, and showcase lower-body grounding stay exact', () => {
+  // idle breathing retracts clavicles gently on inhale
+  const m = idleMotion(1.1);
+  assert.ok(m.leftShoulder[1] !== 0 && m.rightShoulder[1] !== 0, 'clavicles retract/protract with breath');
+  // talking neck anticipates pitch & spine counter-turns
+  const tk = talkMotion(1.2, 1);
+  assert.ok(tk.neck[0] !== 0 && tk.spine[1] !== 0, 'talking engages neck pitch and spine yaw');
+  // showcase idles counter-rotate thighs against hip roll/yaw and keep feet flat on the floor
+  for (const [name, at] of [['hairPlay', 2.0], ['cozyClasp', 1.8], ['daydream', 2.2], ['tailGlance', 1.5]]) {
+    const b = gesture(name, at, 1).bones;
+    assert.ok(Math.abs(b.hips[2] + b.leftUpperLeg[2]) < 1e-9, `${name} left thigh cancels hip roll`);
+    assert.ok(Math.abs(b.hips[2] + b.rightUpperLeg[2]) < 1e-9, `${name} right thigh cancels hip roll`);
+    assert.ok(Math.abs(b.leftUpperLeg[0] + b.leftLowerLeg[0] + b.leftFoot[0]) < 1e-9, `${name} left sole stays flat`);
+    assert.ok(Math.abs(b.rightUpperLeg[0] + b.rightLowerLeg[0] + b.rightFoot[0]) < 1e-9, `${name} right sole stays flat`);
+  }
+});
+
+test('coupled 3-stage aimChainStep leads with head, bridges with neck, and trails with torso smoothly', () => {
+  const chain = createAimChain();
+  const dt = 1 / 60;
+  for (let f = 0; f < 8; f++) aimChainStep(chain, 0.5, -0.3, dt, 1.2);
+  // Early in a glance, head has travelled furthest, neck next, torso trails behind
+  assert.ok(chain.head[0] > chain.neck[0] && chain.neck[0] > chain.torso[0] && chain.torso[0] > 0, 'horizontal cascade order');
+  assert.ok(chain.head[1] < chain.neck[1] && chain.neck[1] < chain.torso[1] && chain.torso[1] < 0, 'vertical cascade order');
+  // Settles cleanly onto the target with zero drift
+  for (let f = 0; f < 180; f++) aimChainStep(chain, 0.5, -0.3, dt, 1.2);
+  assert.ok(Math.abs(chain.head[0] - 0.5) < 1e-3 && Math.abs(chain.torso[0] - 0.5) < 2e-3, 'converges on X');
+  assert.ok(Math.abs(chain.head[1] + 0.3) < 1e-3 && Math.abs(chain.torso[1] + 0.3) < 2e-3, 'converges on Y');
+});
+
+test('crossfadeStep blends C1-continuously with zero velocity kink on onset or reversal and stays in [0, 1]', () => {
+  const s = { w: 0, v: 0 };
+  const dt = 1 / 60;
+  // Frame 1 starts from zero initial velocity and accelerates smoothly (w2 - w1 > w1, unlike exponential ease() whose frame 1 jump is largest)
+  const w1 = crossfadeStep(s, 1, dt, 0.35, 0.25);
+  const w2 = crossfadeStep(s, 1, dt, 0.35, 0.25);
+  assert.ok(w1 > 0 && (w2 - w1) > w1, `gradual C1 onset acceleration: w1=${w1}, dw2=${w2 - w1}`);
+  let prevW = w2;
+  for (let f = 0; f < 4; f++) {
+    const w = crossfadeStep(s, 1, dt, 0.35, 0.25);
+    assert.ok(w >= prevW && w <= 1, 'monotonic rise within [0, 1]');
+    prevW = w;
+  }
+  // Mid-transition reversal preserves positive momentum smoothly on onset (wRev1 > prevW, unlike ease() which snaps downward immediately)
+  const vBefore = s.v;
+  assert.ok(vBefore > 1.0, 'rising velocity before reversal');
+  const wRev1 = crossfadeStep(s, 0, 1 / 120, 0.35, 0.25);
+  assert.ok(wRev1 > prevW && wRev1 <= 1, 'C1 momentum carries forward smoothly before curving back toward 0');
+  for (let f = 0; f < 120; f++) {
+    const w = crossfadeStep(s, 0, dt, 0.35, 0.25);
+    assert.ok(w >= 0 && w <= 1, 'never overshoots outside [0, 1]');
+  }
+  assert.equal(s.w, 0);
+  assert.equal(s.v, 0);
+});
+
+test('hairSway responds to body yaw turns and landing liftSpeed while staying gently bounded', () => {
+  const base = hairSway([0, 0], 0, [0, 0], 0, 0, 0);
+  assert.deepEqual(base, [0, 0]);
+  const turned = hairSway([0, 0], 0, [0, 0], 0, 2.5, 0);
+  assert.ok(turned[0] < 0 && Math.abs(turned[0]) <= 0.12, `body turn trails opposite yaw: ${turned[0]}`);
+  const falling = hairSway([0, 0], 0, [0, 0], 0, 0, -1.8);
+  assert.ok(falling[1] > 0 && falling[1] <= 0.10, `downward drop floats hair slightly upward: ${falling[1]}`);
+});
+
+test('walkTorsoPolish counter-rotates upperChest and shoulders opposite hips and clears the hoodie pocket', () => {
+  assert.equal(walkTorsoPolish(0, 0, 0), null);
+  // At phase = pi/2 (left leg forward), hips rotate -y while spine, chest, upperChest, and shoulders counter-rotate +y
+  const p = walkTorsoPolish(Math.PI / 2, 1, 1);
+  assert.ok(p.hips[1] < -0.04, 'pelvis rotates forward with leading left leg');
+  assert.ok(p.spine[1] > 0.015 && p.chest[1] > 0.025 && p.upperChest[1] > 0.05, 'lumbar, chest and upperChest counter-rotate');
+  assert.ok(p.leftUpperArm[2] > 0.02 && p.rightUpperArm[2] < -0.02, 'upper arms abduct slightly outward from hoodie');
+  // Even in coded walk (clipW = 0), upperChest carries smooth contra-body yaw and pelvic-list counter-tilt
+  const coded = walkTorsoPolish(Math.PI / 2, 1, 0);
+  assert.ok(coded.upperChest[1] > 0.05 && coded.hips[1] === 0);
+});
+
+test('walk start at 60 Hz and 144 Hz keeps boots under her on turn, steps ahead promptly, and never locks a swinging foot', async () => {
+  const { footLockStep } = await import('./logic.mjs');
+  // 1) Gait-phase guard: at 144 Hz takeoff (low height < down, slow horizontal speed < settled), a swinging foot never locks
+  const swingLock = { locked: true, fade: 0, at: [0, 0.069, 0], prev: [0, 0.069, 0] };
+  const released = footLockStep(swingLock, [0.002, 0.078, 0], 0.069, 1 / 144, {
+    down: 0.013, up: 0.030, release: 0.18, settled: 0.50, canLock: false, forceRelease: true,
+  });
+  assert.equal(swingLock.locked, false, 'swinging foot releases stale lock even below up threshold');
+  assert.ok(swingLock.fade > 0 && released[0] < 0.002, 'eases smoothly from anchor without snapping');
+  footLockStep(swingLock, [0.004, 0.075, 0], 0.069, 1 / 144, {
+    down: 0.013, up: 0.030, release: 0.18, settled: 0.50, canLock: false, forceRelease: true,
+  });
+  assert.equal(swingLock.locked, false, 'swinging foot cannot re-acquire floor lock at 144 Hz');
+
+  // 2) Back-set VRM heel origins (`z = -0.021`) stay centered on side-on turns and step ahead of root at both 60 Hz & 144 Hz
+  const vrmRestFeet = { left: [0.044, 0.069, -0.021], right: [-0.048, 0.069, -0.021] };
+  for (const hz of [60, 144]) {
+    for (const side of [1, -1]) {
+      const dt = 1 / hz;
+      const leg = legLength(1.1);
+      const wf = createWalkFeet();
+      let prevRoot = null, minLeadAhead = Infinity, leadAt95 = -Infinity, turnHoldMid = 0;
+      for (let f = 0; f * dt <= 1.25; f++) {
+        const t = f * dt;
+        const g = trip(t, leg, side, false);
+        const vx = prevRoot ? (g.x - prevRoot.x) / dt : 0;
+        const yawVel = prevRoot ? (g.yaw - prevRoot.yaw) / dt : 0;
+        const res = walkFeetStep(wf, {
+          going: g,
+          root: { x: g.x, y: 0, z: 0, yaw: g.yaw, vx, vz: 0, yawVel },
+          restFeet: vrmRestFeet,
+          curFeet: f === 0 ? { left: [...vrmRestFeet.left], right: [...vrmRestFeet.right] } : null,
+          dt,
+        });
+        const lFwd = (res.left.pos[0] - g.x) * side;
+        const rFwd = (res.right.pos[0] - g.x) * side;
+        if (Math.abs(t - 0.55) < dt) turnHoldMid = 0.5 * (lFwd + rFwd);
+        if (t >= 0.65 && t <= 1.20) minLeadAhead = Math.min(minLeadAhead, Math.max(lFwd, rFwd));
+        if (Math.abs(t - 0.95) < dt) leadAt95 = Math.max(lFwd, rFwd);
+        prevRoot = { x: g.x, yaw: g.yaw };
+      }
+      assert.ok(Math.abs(turnHoldMid) < 0.016, `${hz}Hz side=${side} centered turn hold: ${turnHoldMid.toFixed(4)}`);
+      assert.ok(minLeadAhead > -0.012, `${hz}Hz side=${side} lead foot never trails behind hips: ${minLeadAhead.toFixed(4)}`);
+      assert.ok(leadAt95 > 0.08, `${hz}Hz side=${side} lead foot steps cleanly ahead by 0.95s: ${leadAt95.toFixed(4)}`);
+    }
+  }
+});
+
+test('the jump clip plays only in the air, and gives way as her legs fold over the edge', () => {
+  for (const dy of [0.4, -0.4]) {
+    const len = jumpLength(dy);
+    assert.equal(jumpClipWeight(jump(0.2, dy)), 0, 'the crouch before the jump is her own pose');
+    assert.equal(jumpClipWeight(jump(len - 0.1, dy)), 0, 'so is the landing');
+    let peak = 0;
+    for (let t = JUMP_PREP; t < len; t += 0.02) peak = Math.max(peak, jumpClipWeight(jump(t, dy)));
+    assert.ok(peak > 0.3, `the clip shows in the air (${peak})`);
+  }
+  // up onto a window: by the time she comes down onto the edge her legs are the seated pose, not the clip's
+  const land = jumpLength(0.4) - 0.56;
+  assert.ok(jumpClipWeight(jump(land - 0.05, 0.4)) < 0.05);
+  assert.equal(jumpClipWeight(null), 0);
+});
+
+test('planPerch skips sub-seat-line ledges via minUp and resolveWalkJump adapts or aborts when a ledge moves or vanishes', async () => {
+  const { resolveWalkJump } = await import('./logic.mjs');
+  const seats = [
+    { id: -2001, x: 0, half: 150, y: -10 },     // below seat line (~120 px)
+    { id: -2002, x: 80, half: 150, y: -320 },   // jumpable ledge
+  ];
+  const picked = planPerch(seats, 0.0, 24, 1, 132);
+  assert.equal(picked?.id, -2002);
+
+  // Live ledge scrolled up slightly while walking -> updated rise
+  assert.ok(Math.abs(resolveWalkJump(0.9, -2002, [{ id: -2002, x: 0, half: 150, y: -364 }], 220, 0.544) - (364 / 220 - 0.544)) < 1e-6);
+  // Ledge vanished while walking -> aborts jump instead of leaping into empty air
+  assert.equal(resolveWalkJump(0.9, -2002, [{ id: -2005, x: 0, half: 150, y: -320 }], 220, 0.544), null);
+  // Empty seats list (standalone harness) -> preserves planned rise
+  assert.equal(resolveWalkJump(0.9, -2002, [], 220, 0.544), 0.9);
+});
+
+test('nod and headShake use upper-body adds only, cascade head-neck-chest smoothly, and speechGestureFor adapts to seats', async () => {
+  const { speechGestureFor } = await import('./logic.mjs');
+  for (const name of ['nod', 'headShake']) {
+    const len = GESTURES[name];
+    assert.ok(len >= 2.0 && len <= 2.4, `${name} duration=${len}`);
+    let peakHead = 0, maxStep = 0, prevH = [0, 0, 0];
+    for (let t = 0; t < len; t += 1 / 60) {
+      const g = gesture(name, t, 1);
+      assert.deepEqual(g.bones, {}, `${name} leaves arm/leg/ledge bones untouched`);
+      const h = g.adds.head || [0, 0, 0];
+      const step = Math.hypot(h[0] - prevH[0], h[1] - prevH[1], h[2] - prevH[2]);
+      maxStep = Math.max(maxStep, step);
+      peakHead = Math.max(peakHead, Math.hypot(h[0], h[1], h[2]));
+      prevH = h;
+    }
+    assert.ok(peakHead > 0.11, `${name} clearly visible (${peakHead.toFixed(3)} rad)`);
+    assert.ok(maxStep < 0.06, `${name} smooth per-frame step (${maxStep.toFixed(4)} rad)`);
+  }
+  assert.equal(speechGestureFor('curious', {}), 'curious');
+  assert.equal(speechGestureFor('nod', { perched: true }), 'nod');
+  assert.equal(speechGestureFor('headShake', { seated: true }), 'headShake');
+  // Standing-only arm/jump moves adapt safely when perched or seated so hands never leave the ledge or knees
+  assert.equal(speechGestureFor('hop', { perched: true }), 'smile');
+  assert.equal(speechGestureFor('wave', { perched: true }), 'smile');
+  assert.equal(speechGestureFor('think', { seated: true }), 'curious');
+  // Suppressed during locomotion, hiding, focus desk, or piano
+  assert.equal(speechGestureFor('smile', { walking: true }), null);
+  assert.equal(speechGestureFor('smile', { jumping: true }), null);
+  assert.equal(speechGestureFor('smile', { atDesk: true }), null);
+  assert.equal(speechGestureFor('unknownMove', {}), null);
+});
+
+test('when the walk clip lets go, her coded steps carry on from where her feet are (no pop at a stop)', () => {
+  const state = createWalkFeet();
+  const restFeet = { left: [0.05, 0.07, 0], right: [-0.05, 0.07, 0] };
+  const pause = { amount: 0, speed: 0, peek: 0, turnDir: 0, phase: Math.PI, yaw: -1.25 };
+  const root = { x: 0, y: 0, z: 0, yaw: -1.25, vx: 0, vz: 0, yawVel: 0 };
+  walkFeetStep(state, { going: pause, root, restFeet, dt: 1 / 60 });
+  rebaseWalkFeet(state, { left: [0.046, 0.072, 0.035], right: [-0.041, 0.070, -0.066] });
+  const out = walkFeetStep(state, { going: pause, root, restFeet, dt: 1 / 60 });
+  assert.deepEqual([out.left.pos[0], out.left.pos[2]], [0.046, 0.035]);
+  assert.deepEqual([out.right.pos[0], out.right.pos[2]], [-0.041, -0.066]);
+  rebaseWalkFeet({ active: false }, { left: [0, 0, 0] });      // (not walking: nothing to do)
+});
+
+test('her hips never pop as a turn on the spot starts or its stepping foot changes', () => {
+  const st = createWalkFeet(), restFeet = { left: [0.05, 0.07, 0], right: [-0.05, 0.07, 0] };
+  let prev = null, worst = 0;
+  for (let i = 0; i < 400; i++) {
+    const g = stroll((i + 1) / 60, 0.3, 1, false);
+    if (!g) break;
+    const out = walkFeetStep(st, { going: g, root: { x: g.x, y: 0, z: 0, yaw: g.yaw, vx: 0, vz: 0, yawVel: 0 }, restFeet, dt: 1 / 60 });
+    if (prev) worst = Math.max(worst, Math.hypot(out.hipSway - prev[0], out.hipDrop - prev[1]));
+    prev = [out.hipSway, out.hipDrop];
+  }
+  assert.ok(worst < 0.003, `hips moved ${worst} m in one frame`);
 });

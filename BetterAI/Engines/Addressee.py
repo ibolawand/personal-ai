@@ -16,8 +16,8 @@ import re
 FOLLOWUP_S = 30     # after she wakes or answers, you can just talk
 ASKED_S = 45        # ...longer when she asked you something
 AT_DESK_S = 20      # your face (or keyboard/mouse use) this recently = you're the one talking
-QUIET_RATIO = 0.4    # this much quieter than Lala's usual level at the mic = someone further away, or a video
-OTHER_LANGUAGE_P = 0.8
+QUIET_RATIO = 0.35   # this much quieter than Lala's usual level at the mic = someone further away, or a video
+OTHER_LANGUAGE_P = 0.85
 NAME_RE = re.compile(r"\b(?:aria|arya|ariya|ariah)\b", re.I)
 
 

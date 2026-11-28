@@ -12,12 +12,31 @@ Everything in one DB:
 
 import sqlite3
 import datetime
+import re
 import threading
 import time
 
 import os
 
 DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "aria_memory.db")
+
+_MEM_STOP = {
+    "the", "and", "for", "that", "this", "with", "from", "have", "has", "was", "were", "are", "you", "your",
+    "about", "what", "when", "where", "how", "why", "can", "could", "would", "should", "will", "just", "like",
+    "really", "very", "some", "into", "out", "over", "then", "than", "them", "they", "their", "there", "here",
+    "user", "lala", "aria",
+}
+
+
+def _fact_key(text: str) -> str:
+    """Normalized key for deduplicating near-identical facts (case, punctuation, leading 'User'/'Lala')."""
+    s = re.sub(r"^(?:the\s+)?(?:user|lala)(?:'s)?\s+", "", (text or "").strip().lower())
+    s = re.sub(r"[^a-z0-9]+", " ", s).strip()
+    return s
+
+
+def _keywords(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9#+']+", (text or "").lower()) if len(w) >= 3 and w not in _MEM_STOP}
 
 
 class AriaMemory:
@@ -91,17 +110,33 @@ class AriaMemory:
             """)
 
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             cols = [r[1] for r in conn.execute("PRAGMA table_info(reminders)")]
             if "repeat" not in cols:   # daily | weekdays | weekly | monthly | mon,thu  (NULL = once)
                 conn.execute("ALTER TABLE reminders ADD COLUMN repeat TEXT DEFAULT NULL")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(done, due)")
 
     def _connect(self):
-        return sqlite3.connect(DB_FILE, check_same_thread=False)
+        conn = sqlite3.connect(DB_FILE, timeout=5.0, check_same_thread=False)
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
 
     # ── Facts ─────────────────────────────────────────────────
     def save_memory(self, fact: str):
+        fact = (fact or "").strip()
+        if not fact:
+            return
+        key = _fact_key(fact)
         with self._lock:
             with self._connect() as conn:
+                if key:
+                    existing = conn.execute("SELECT id, fact FROM memories").fetchall()
+                    for row_id, old in existing:
+                        if _fact_key(old) == key:
+                            conn.execute("UPDATE memories SET hits = hits + 1 WHERE id = ?", (row_id,))
+                            return
                 try:
                     conn.execute("INSERT INTO memories (fact) VALUES (?)", (fact,))
                 except sqlite3.IntegrityError:
@@ -117,6 +152,26 @@ class AriaMemory:
                     (limit,)
                 ).fetchall()
         return [r[0] for r in rows]
+
+    def relevant_memories(self, query: str, limit: int = 5, exclude=()) -> list:
+        """Facts relevant to `query` beyond `exclude`, ranked by keyword overlap then hits."""
+        q_words = _keywords(query)
+        if not q_words:
+            return []
+        skip = set(exclude or ())
+        with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute("SELECT fact, hits FROM memories ORDER BY hits DESC, created DESC").fetchall()
+        scored = []
+        for fact, hits in rows:
+            if fact in skip:
+                continue
+            f_words = _keywords(fact)
+            overlap = len(q_words & f_words)
+            if overlap:
+                scored.append((overlap, hits, fact))
+        scored.sort(key=lambda x: (-x[0], -x[1]))
+        return [f for _, _, f in scored[:limit]]
 
     def forget(self, fact: str):
         with self._lock:
@@ -162,15 +217,35 @@ class AriaMemory:
                                     "WHERE date(ts, 'localtime') = ? ORDER BY id", (day,)).fetchall()
 
     def search_messages(self, words: list, limit: int = 8) -> list:
-        """[(date, HH:MM, role, content)] of messages containing all the words, newest first."""
+        """[(date, HH:MM, role, content)] of messages matching the query words, newest first.
+        Tries all words (AND) first; if empty and multi-word, falls back to best partial-word matches."""
         if not words:
             return []
-        where = " AND ".join("lower(content) LIKE ?" for _ in words)
+        low = [w.lower() for w in words]
+        where = " AND ".join("lower(content) LIKE ?" for _ in low)
         with self._lock:
             with self._connect() as conn:
-                return conn.execute(f"SELECT date(ts, 'localtime'), strftime('%H:%M', ts, 'localtime'), role, content "
-                                    f"FROM messages WHERE {where} ORDER BY id DESC LIMIT ?",
-                                    [f"%{w.lower()}%" for w in words] + [limit]).fetchall()
+                rows = conn.execute(
+                    f"SELECT date(ts, 'localtime'), strftime('%H:%M', ts, 'localtime'), role, content "
+                    f"FROM messages WHERE {where} ORDER BY id DESC LIMIT ?",
+                    [f"%{w}%" for w in low] + [limit],
+                ).fetchall()
+                if rows or len(low) < 2:
+                    return rows
+                or_where = " OR ".join("lower(content) LIKE ?" for _ in low)
+                candidates = conn.execute(
+                    f"SELECT id, date(ts, 'localtime'), strftime('%H:%M', ts, 'localtime'), role, content "
+                    f"FROM messages WHERE {or_where} ORDER BY id DESC LIMIT 80",
+                    [f"%{w}%" for w in low],
+                ).fetchall()
+        scored = []
+        for row_id, day, hhmm, role, content in candidates:
+            c = (content or "").lower()
+            hits = sum(1 for w in low if w in c)
+            if hits:
+                scored.append((hits, row_id, (day, hhmm, role, content)))
+        scored.sort(key=lambda x: (-x[0], -x[1]))
+        return [row for _, _, row in scored[:limit]]
 
     def messages_today(self) -> int:
         """How many messages Lala sent today (local time)."""
@@ -180,12 +255,15 @@ class AriaMemory:
                                    "date(ts, 'localtime') = date('now', 'localtime')").fetchone()
         return row[0] if row else 0
 
-    def load_history(self, limit: int = 10) -> list:
+    def load_history(self, limit: int = 10, within_hours=None) -> list:
+        """The last `limit` turns; with `within_hours`, only those from that recent (older talk is a stale topic)."""
+        where, args = "", [limit * 2]
+        if within_hours is not None:
+            where, args = "WHERE ts >= datetime('now', ?) ", [f"-{float(within_hours)} hours", limit * 2]
         with self._lock:
             with self._connect() as conn:
                 rows = conn.execute(
-                    "SELECT role, content FROM messages ORDER BY id DESC LIMIT ?",
-                    (limit * 2,)
+                    f"SELECT role, content FROM messages {where}ORDER BY id DESC LIMIT ?", args
                 ).fetchall()
         rows.reverse()
         return [{"role": r[0], "content": r[1]} for r in rows]

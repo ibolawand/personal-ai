@@ -734,7 +734,6 @@ class NoteWriter:
         self.notion = notion
         self.model = model
         self.ask = ask or self._ollama
-        self.local = None                   # set by Aria when she puts the big model in front of `ask`: the local one
 
     def _ollama(self, prompt, history=(), temperature=0.3):
         import ollama
@@ -745,7 +744,7 @@ class NoteWriter:
         return resp["message"]["content"]
 
     def _md(self, prompt, history=(), temperature=0.3, local=False) -> str:
-        return strip_fence((self.local or self.ask if local else self.ask)(prompt, history=history, temperature=temperature))
+        return strip_fence(self.ask(prompt, history=history, temperature=temperature))
 
     # ── which note ──
 

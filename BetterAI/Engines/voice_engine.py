@@ -12,7 +12,7 @@ from scipy import signal
 import soundfile as sf
 from gradio_client import Client
 
-from Engines import LipSync, VoiceStyle
+from Engines import LipSync, SpeechTags, VoiceStyle
 
 # --- WHICH TTS ---
 # kokoro (default): small and smooth, runs on the CPU so the whole GPU stays free for the LLM.
@@ -24,9 +24,6 @@ TTS_ENGINE = os.environ.get("TTS_ENGINE", "kokoro").lower()
 KOKORO_VOICE = os.environ.get("KOKORO_VOICE", "af_heart*0.5+af_bella*0.5")
 VOICE_LIFT = float(os.environ.get("VOICE_LIFT", "2.0"))
 KOKORO_DEVICE = os.environ.get("KOKORO_DEVICE", "cpu")
-# Claude's voice when he talks with her (Engines/Duet.py): a calm male voice, so you hear who is who
-CLAUDE_VOICE = os.environ.get("CLAUDE_VOICE", "am_michael")
-CLAUDE_LIFT = float(os.environ.get("CLAUDE_LIFT", "0"))
 KOKORO_SR = 24000
 
 # --- CHATTERBOX CONFIG ---
@@ -52,6 +49,7 @@ ECHO_OVERLAP = 0.6               # this share of the heard words in what she's s
 LEAD_HOOKS = (
     "stop", "wait", "hold on", "hang on", "actually",
     "no", "shut up", "listen", "sorry", "excuse me", "please",
+    "hey", "okay", "ok", "never mind", "nevermind", "cancel", "enough",
 )
 
 # Calmer delivery: lower exaggeration = less dramatic, lower cfg = slower, more relaxed pace.
@@ -115,6 +113,24 @@ def speech_span(audio: np.ndarray, sr: int) -> tuple[int, int]:
     return max(0, int(idx[0]) - pad), min(len(audio), int(idx[-1]) + pad)
 
 
+_FILTER_CACHE = {}
+
+
+def _polish_filters(sr: int):
+    """Cached Butterworth SOS filters per sample rate so polish_audio doesn't redesign them on every sentence."""
+    cached = _FILTER_CACHE.get(sr)
+    if cached is not None:
+        return cached
+    nyq = sr / 2
+    hp = signal.butter(2, 80 / nyq, "highpass", output="sos")
+    lp = signal.butter(2, 8500 / nyq, "lowpass", output="sos") if nyq > 9000 else None
+    hi = min(9000, nyq * 0.95)
+    bp = signal.butter(2, [5000 / nyq, hi / nyq], "bandpass", output="sos") if hi > 5000 else None
+    cached = (hp, lp, bp)
+    _FILTER_CACHE[sr] = cached
+    return cached
+
+
 def polish_audio(audio: np.ndarray, sr: int) -> np.ndarray:
     """Make TTS output easier on the ears: trim, de-rumble, soften harsh highs,
     tame sibilance, level the volume, soft-limit peaks, and fade the edges (no clicks)."""
@@ -137,16 +153,15 @@ def polish_audio(audio: np.ndarray, sr: int) -> np.ndarray:
     start, end = speech_span(audio, sr)
     audio = audio[start:end]
 
-    nyq = sr / 2
+    hp, lp, bp = _polish_filters(sr)
     # rumble below 80 Hz
-    audio = signal.sosfilt(signal.butter(2, 80 / nyq, "highpass", output="sos"), audio)
+    audio = signal.sosfilt(hp, audio)
     # harshness: gentle roll-off above ~8.5 kHz
-    if nyq > 9000:
-        audio = signal.sosfilt(signal.butter(2, 8500 / nyq, "lowpass", output="sos"), audio)
+    if lp is not None:
+        audio = signal.sosfilt(lp, audio)
     # de-esser: when the 5–9 kHz band gets loud, turn just that band down
-    hi = min(9000, nyq * 0.95)
-    if hi > 5000:
-        band = signal.sosfilt(signal.butter(2, [5000 / nyq, hi / nyq], "bandpass", output="sos"), audio)
+    if bp is not None:
+        band = signal.sosfilt(bp, audio)
         win = max(1, int(0.005 * sr))
         band_env = np.sqrt(np.convolve(band ** 2, np.ones(win) / win, mode="same"))
         full_env = np.sqrt(np.convolve(audio ** 2, np.ones(win) / win, mode="same")) + 1e-6
@@ -215,7 +230,10 @@ def _say_time24(m: re.Match) -> str:
 
 
 def _say_date(m: re.Match) -> str:
-    return f"{MONTHS[int(m.group(2)) - 1]} {int(m.group(3))}"
+    month, day = int(m.group(2)), int(m.group(3))
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return m.group(0)
+    return f"{MONTHS[month - 1]} {day}"
 
 
 # Things Kokoro says wrong (checked via its phonemes): "C#" lost its "#", "MyNotion" was "mi-NO-tion",
@@ -244,6 +262,7 @@ CHAT_RE = re.compile(r"(?<![\w/])(" + "|".join(re.escape(w) for w in CHAT_WORDS)
 
 
 def normalize_for_tts(text: str) -> str:
+    text = SpeechTags.strip_tags(text or "")
     text = CHAT_RE.sub(lambda m: CHAT_WORDS[m.group(1).lower()], text)
     for pattern, spoken in PRONOUNCE:
         text = re.sub(pattern, spoken, text)
@@ -262,19 +281,26 @@ def normalize_for_tts(text: str) -> str:
     return text.strip()
 
 
-FIRST_CHUNK_MIN = 60     # a first sentence longer than this starts playing after its first clause
+FIRST_CHUNK_MIN = 36     # a first sentence longer than this starts playing after its first clause
+FIRST_CLAUSE_CONJ_MIN = 54  # comma-less first sentences longer than this split cleanly before a natural conjunction
 
 
 def first_chunks(sentence: str) -> list:
-    """The first sentence, split after its first comma/dash when it's long: the voice is made on the CPU (~1 s for a
-    long sentence), so speaking can start after the first clause while the rest is being made."""
+    """The first sentence, split after its first comma/dash (or a natural conjunction when long with no punctuation):
+    the voice is made on the CPU (~0.4 s for a short clause vs ~1.0–1.6 s for a full sentence), so speaking can
+    start early while the rest is being made."""
     if len(sentence) <= FIRST_CHUNK_MIN:
         return [sentence]
-    m = re.search(r"[,;:—–] ", sentence[15:])
-    if not m or len(sentence) - (15 + m.end()) < 12:
-        return [sentence]
-    cut = 15 + m.end()
-    return [sentence[:cut].strip(), sentence[cut:].strip()]
+    m = re.search(r"[,;:—–] ", sentence[12:])
+    if m and len(sentence) - (12 + m.end()) >= 10:
+        cut = 12 + m.end()
+        return [sentence[:cut].strip(), sentence[cut:].strip()]
+    if len(sentence) > FIRST_CLAUSE_CONJ_MIN:
+        m = re.search(r"\s+(?:and|but|so|because|while|when|then)\s+", sentence[18:], re.I)
+        if m and len(sentence) - (18 + m.start()) >= 14:
+            cut = 18 + m.start()
+            return [sentence[:cut].strip(), sentence[cut:].strip()]
+    return [sentence]
 
 
 def split_first(piece) -> list:
@@ -283,8 +309,8 @@ def split_first(piece) -> list:
     if len(parts) == 1:
         return [piece]
     head = VoiceStyle.Piece(parts[0], piece.style, piece.speed, piece.lift, piece.gain, piece.pause_before,
-                            VoiceStyle.COMMA_PAUSE_S)
-    tail = VoiceStyle.Piece(parts[1], piece.style, piece.speed, piece.lift, piece.gain, 0.0, piece.pause_after)
+                            VoiceStyle.COMMA_PAUSE_S, piece.gesture)
+    tail = VoiceStyle.Piece(parts[1], piece.style, piece.speed, piece.lift, piece.gain, 0.0, piece.pause_after, "")
     return [head, tail]
 
 
@@ -327,8 +353,6 @@ class VoiceEngine:
         self._tts = None
         self._style_voices = {}
         self._expressive_voices = {}
-        self._claude_voice = None
-        self._mouth = True               # her mouth moves with the sound (not while Claude talks)
         if TTS_ENGINE == "chatterbox":
             print("[VoiceEngine] Loading Chatterbox...")
             from chatterbox.tts import ChatterboxTTS
@@ -337,13 +361,22 @@ class VoiceEngine:
             print("[VoiceEngine] Chatterbox ready.")
         else:
             print(f"[VoiceEngine] Loading Kokoro ({KOKORO_VOICE} on {KOKORO_DEVICE})...")
+            import torch
+            if KOKORO_DEVICE == "cpu":
+                # Benchmarked on a 16-thread CPU: 6 threads beat the default 8 by ~20% on short clauses (less SMT contention)
+                env_threads = os.environ.get("KOKORO_THREADS")
+                if env_threads:
+                    torch.set_num_threads(max(1, int(env_threads)))
+                elif (os.cpu_count() or 0) >= 12:
+                    torch.set_num_threads(6)
             from kokoro import KPipeline
             self._kokoro = KPipeline(lang_code=KOKORO_VOICE.strip()[0], device=KOKORO_DEVICE, repo_id="hexgrad/Kokoro-82M")
             self._tts_sr = KOKORO_SR
             self._voice = blend_voice(self._kokoro, KOKORO_VOICE)
             self._style_voices = style_voices(self._kokoro, self._voice)
             self._expressive_voices = style_voices(self._kokoro, self._voice, max_share=0.22)
-            list(self._kokoro("Ready.", voice=self._voice))  # warm-up, so the first real sentence is quick
+            with torch.inference_mode():
+                list(self._kokoro("Ready.", voice=self._voice))  # warm-up, so the first real sentence is quick
             print("[VoiceEngine] Kokoro ready.")
 
         self.rvc_client = None
@@ -364,27 +397,18 @@ class VoiceEngine:
         self.playback_thread.start()
 
     # ------------------------------------------------------------------ speak
-    def speak(self, text: str, speaker: str = "aria") -> str | None:
+    def speak(self, text: str) -> str | None:
         if not text or not normalize_for_tts(text):
             return None
         # split before cleaning: each sentence keeps its emojis until VoiceStyle has read its feeling from them
-        return self.speak_sentences(re.split(r'(?<=[.!?\n])\s+', text), speaker=speaker)
+        return self.speak_sentences(re.split(r'(?<=[.!?\n])\s+', text))
 
-    def _voice_for(self, speaker, style, profile=None):
-        """(voice pack, base lift) for a sentence. Claude has one voice: the emotion's pace and pitch still apply,
-        but her voice mixes (female voices) don't."""
-        if speaker == "claude" and self._kokoro is not None:
-            if self._claude_voice is None:
-                try:
-                    self._claude_voice = blend_voice(self._kokoro, CLAUDE_VOICE)
-                except Exception as e:
-                    print(f"[VoiceEngine] Claude's voice {CLAUDE_VOICE} didn't load: {e}")
-                    self._claude_voice = self._voice
-            return self._claude_voice, CLAUDE_LIFT
+    def _voice_for(self, style, profile=None):
+        """(voice pack, base lift) for a sentence."""
         voices = getattr(self, "_expressive_voices", self._style_voices) if profile == "expressive" else self._style_voices
         return voices.get(style) if self._kokoro else None, VOICE_LIFT
 
-    def speak_sentences(self, sentences, speaker: str = "aria") -> str | None:
+    def speak_sentences(self, sentences) -> str | None:
         """Speak sentences as they arrive. `sentences` can be a generator fed by the LLM stream:
         sentence 1 is synthesized and playing while later ones are still being written."""
         self._interrupted = False
@@ -397,8 +421,7 @@ class VoiceEngine:
         interrupt_thread = threading.Thread(target=self._listen_for_interrupt, daemon=True)
         interrupt_thread.start()
 
-        delivery = VoiceStyle.Delivery(self._current_mood, profile="natural" if speaker == "claude" else None)
-        self._mouth = speaker != "claude"
+        delivery = VoiceStyle.Delivery(self._current_mood)
 
         def pieces():
             first = True
@@ -406,7 +429,7 @@ class VoiceEngine:
                 sentence = normalize_for_tts(raw or "").strip()
                 if not sentence:
                     continue
-                for piece in delivery.pieces(sentence, raw):
+                for piece in delivery.pieces(sentence, raw, normalize=normalize_for_tts):
                     yield from (split_first(piece) if first else [piece])
                 first = False
 
@@ -414,7 +437,7 @@ class VoiceEngine:
             if self._interrupted:
                 break
             self._spoken_words.update(_words(piece.text))
-            voice, base_lift = self._voice_for(speaker, piece.style, delivery.profile)
+            voice, base_lift = self._voice_for(piece.style, delivery.profile)
             audio_np, sr, mouth = self._synthesize_piece(piece, voice, base_lift)
             if audio_np is not None and not self._interrupted:
                 trimmed = speech_span(audio_np, sr)[0] if mouth else 0
@@ -425,7 +448,7 @@ class VoiceEngine:
                 if mouth:
                     shift = len(before) / sr - trimmed / sr
                     mouth = LipSync.shift_timeline(mouth, shift)
-                self.audio_queue.put((np.concatenate([before, audio_np, after]), sr, mouth))
+                self.audio_queue.put((np.concatenate([before, audio_np, after]), sr, mouth, piece.style, piece.gesture))
                 if self.first_audio_at is None:
                     self.first_audio_at = time.time()
 
@@ -467,10 +490,12 @@ class VoiceEngine:
                 return None, self._tts_sr, None
 
             if self._kokoro is not None:
+                import torch
                 semitones = (VOICE_LIFT if base_lift is None else base_lift) + lift_by
                 pace = (speed or self._speed) / lift_rate(semitones)
-                results = [r for r in self._kokoro(text, voice=voice if voice is not None else self._voice, speed=pace)
-                           if r.audio is not None]
+                with torch.inference_mode():
+                    results = [r for r in self._kokoro(text, voice=voice if voice is not None else self._voice, speed=pace)
+                               if r.audio is not None]
                 if not results:
                     return None, KOKORO_SR, None
                 audio = lift(np.concatenate([r.audio.numpy() for r in results]).astype(np.float32), semitones)
@@ -539,18 +564,40 @@ class VoiceEngine:
             return None
 
     # --------------------------------------------------------------- playback
-    def _playback_worker(self):
+    def _body_mood(self, style, audio, sr):
+        """The body mood for the piece that starts playing now, from the same style the voice uses."""
+        send = getattr(self.controller, "set_body_mood", None)
+        if not style or not send:
+            return
+        body = VoiceStyle.body_mood(style)
+        if body:
+            send(body[0], body[1], max(1.2, min(12.0, len(audio) / max(1, sr) + 0.2)), False)
+
+    def _speech_gesture(self, gesture: str):
+        """A sentence-level body gesture synced to the start of this audio piece."""
+        send = getattr(self.controller, "speech_gesture", None)
+        if gesture and send:
+            send(gesture)
+
+    def _playback_worker(self, q=None):
         stream = None
-        current_sr = self._tts_sr
+        current_sr = getattr(self, "_tts_sr", KOKORO_SR)
+        work_q = q if q is not None else self.audio_queue
+        pa = getattr(self, "p", None) or getattr(self, "_pa", None)
 
         while True:
             try:
-                audio_np, sr, *rest = self.audio_queue.get(timeout=0.1)
+                item = work_q.get(timeout=0.1)
             except queue.Empty:
                 self.is_playing = False
-                time.sleep(0.02)
                 continue
 
+            if item is None:
+                work_q.task_done()
+                self.is_playing = False
+                break
+
+            audio_np, sr, *rest = item
             try:
                 self.is_playing = True
 
@@ -559,7 +606,7 @@ class VoiceEngine:
                         stream.stop_stream()
                         stream.close()
                     current_sr = sr
-                    stream = self.p.open(
+                    stream = pa.open(
                         format=pyaudio.paFloat32,
                         channels=1,
                         rate=current_sr,
@@ -568,22 +615,23 @@ class VoiceEngine:
                     )
 
                 # her mouth plays this piece's timeline on its own clock, from now
-                if rest and rest[0] and self.controller and self._mouth and hasattr(self.controller, "speech"):
+                if rest and rest[0] and self.controller and hasattr(self.controller, "speech"):
                     self.controller.speech(rest[0])
+                # the same emotion and sentence gesture the voice is about to say, sent when the piece starts playing
+                self._body_mood(rest[1] if len(rest) > 1 else None, audio_np, sr)
+                self._speech_gesture(rest[2] if len(rest) > 2 else "")
                 chunk_size = 256
                 for i in range(0, len(audio_np), chunk_size):
                     if self._interrupted:
                         break
                     chunk = audio_np[i: i + chunk_size]
-                    if self.controller and self._mouth:
+                    if self.controller:
                         self.controller.feed_audio(chunk)
-                    elif self.controller and hasattr(self.controller, "feed_claude_audio"):
-                        self.controller.feed_claude_audio(chunk)      # his figure's mouth
                     stream.write(chunk.tobytes())
             except Exception as e:
                 print(f"[VoiceEngine] Playback error: {e}")
             finally:
-                self.audio_queue.task_done()
+                work_q.task_done()
 
     # -------------------------------------------------------------- interrupt
     def _listen_for_interrupt(self):

@@ -28,13 +28,31 @@ export function buildFocusDesk(THREE, layout) {
   const pen = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.003, 0.075, 8), violet);
   pen.name = 'focus-pen';
   group.add(pen);
+  // Warm anime desk lamp & study mug on the far corner of the desk
+  const lampX = -width * 0.34, lampZ = centre + depth * 0.18;
+  box(0.048, 0.008, 0.048, violet, lampX, y - 0.004, lampZ);
+  box(0.008, 0.095, 0.008, wood, lampX, y + 0.045, lampZ);
+  const shadeMat = new THREE.MeshBasicMaterial({ color: 0xffdf9a, transparent: true, opacity: 0.95 });
+  const shade = new THREE.Mesh(new THREE.ConeGeometry(0.032, 0.036, 12, 1, true), shadeMat);
+  shade.position.set(lampX + 0.014, y + 0.092, lampZ - 0.006);
+  shade.rotation.z = -0.35;
+  const glowMat = new THREE.MeshBasicMaterial({ color: 0xffe4a0, transparent: true, opacity: 0, depthWrite: false });
+  const glow = new THREE.Mesh(new THREE.SphereGeometry(0.046, 12, 10), glowMat);
+  glow.position.set(lampX + 0.018, y + 0.078, lampZ - 0.008);
+  const mugMat = material(0xf6f0ff);
+  const deskMug = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.014, 0.032, 12), mugMat);
+  deskMug.position.set(width * 0.34, y + 0.012, centre + depth * 0.16);
+  group.add(shade, glow, deskMug);
   const target = new THREE.Vector3(), pole = new THREE.Vector3(), direction = new THREE.Vector3();
   const localPen = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
   return {
     group,
-    update(rig, stage, t, floorY, hands = null) {
+    update(rig, stage, t, floorY, hands = null, hour = 12) {
       group.visible = stage.show > 0.001;
       if (!group.visible) return;
+      const evening = (hour >= 17.5 || hour < 7) ? 1 : 0.25;
+      shadeMat.color.setHex(evening > 0.5 ? 0xffe8a8 : 0xd9cef5);
+      glowMat.opacity = evening > 0.5 ? (0.16 + 0.04 * Math.sin(t * 2.1)) * stage.show : 0;
       group.position.set(rig.root.position.x, floorY, rig.root.position.z);
       group.rotation.y = PIANO.yaw * stage.turn;
       group.scale.setScalar(Math.max(0.001, stage.show));

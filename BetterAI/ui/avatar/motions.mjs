@@ -1,8 +1,8 @@
 // Her motion clips: real animation under the movement logic.mjs decides. A clip has the weight shifts, overlap and
 // follow-through that summed sine waves don't. Two kinds of file (motions/README.md):
 // - Quaternius' Universal Animation Library (clips.glb, CC0): sitting; an Unreal-style mannequin;
-// - Mixamo clips (*.fbx, one clip each, downloaded by Lala "in place" and "without skin"): her walk; Mixamo's
-//   rig. (Standing stays her own coded motion: the idle clips tried looked worse.)
+// - Mixamo clips (*.fbx, one clip each, downloaded by Lala "in place" and "without skin"): optional walks (her own
+//   coded walk is the default); Mixamo's rig.
 // Each clip is retargeted to her VRM's bones here, once, when it loads: every frame as a rotation of each of her
 // (normalised) bones, measured from the clip's own T-pose, turned to face the way she faces. vrmrig.mjs plays them
 // (setMotion) and avatar.js says which and how much.
@@ -38,7 +38,11 @@ export const PARENT = {
 export const MOVED = Object.keys(PARENT).concat('hips');
 /** The files and what she plays from each, by what it's for: the clip's name in the file (a Mixamo file has one). */
 export const SOURCES = [
-  { file: 'clips.glb', rig: 'ual', clips: { sit: 'Sitting_Idle_Loop', sitTalk: 'Sitting_Talking_Loop' } },
+  { file: 'clips.glb', rig: 'ual', clips: {
+    sit: 'Sitting_Idle_Loop', sitTalk: 'Sitting_Talking_Loop',
+    stand: 'Idle_Loop',
+    jumpLoop: 'Jump_Loop', dance: 'Dance_Loop',
+  } },
   { file: 'walk.fbx', rig: 'mixamo', clips: { walk: 0 } },
   { file: 'catwalk.fbx', rig: 'mixamo', clips: { catwalk: 0 } },
 ];
@@ -49,11 +53,19 @@ const LEGS = ['leftUpperLeg', 'rightUpperLeg', 'leftLowerLeg', 'rightLowerLeg', 
 const UPPER = ['spine', 'chest', 'neck', 'head', 'leftShoulder', 'rightShoulder', 'leftUpperArm', 'rightUpperArm',
                'leftLowerArm', 'rightLowerArm', 'leftHand', 'rightHand'];
 const only = (names, w = 1) => Object.fromEntries(names.map(n => [n, w]));
-export const MASKS = {
-  full: { hips: 1, ...only(UPPER), ...only(LEGS) },
-  sit: only(UPPER),
-};
+export const MASKS = { full: { hips: 1, ...only(UPPER), ...only(LEGS) }, walkUpper: { hips: 0.6, ...only(UPPER) },
+  // (walking, her own neck and head keep most of their say: the clip's walker looks up and ahead)
+  walkBody: { hips: 1, ...only(UPPER), neck: 0.35, head: 0.25 }, walkLegs: only(LEGS), sit: only(UPPER),
+  // standing: all of her, legs too, so the clip's hips, spine and feet stay the balanced whole they were captured as
+  // (only its hips over her own narrow stance, or only its spine over her own hips, made her stand crooked); her neck
+  // and head keep some say for where she looks
+  stand: { hips: 1, ...only(UPPER), ...only(LEGS), neck: 0.45, head: 0.35 },
+  jump: { hips: 0.75, ...only(UPPER), ...only(LEGS, 0.75), neck: 0.5, head: 0.4 },
+  dance: { hips: 0.85, ...only(UPPER), ...only(LEGS, 0.65), neck: 0.5, head: 0.4 } };
 const BAKE_FPS = 30;
+/** Standing clips: turned to face her viewer on average, and their feet brought in (see bake): `wide`, `step`: how
+ *  much of the clip's own sideways and front-to-back foot offset from each hip she keeps. */
+export const STANCE = { stand: { wide: 0.35, step: 0.45 } };
 
 
 /** Where in a looping clip of `frames` frames time `t` falls: [frame, next frame, how far between them]. */
@@ -63,10 +75,11 @@ export function frameAt(t, frames, fps = BAKE_FPS) {
 }
 
 /** Her walk's phase (logic.mjs walkCycle: her left leg furthest forward at π/2) → the time in a walk clip whose left
- *  leg is furthest forward at `lead` seconds and which takes `cycles` strides of both legs. */
+ *  leg is furthest forward at `lead` seconds and which takes `cycles` strides of both legs, wrapped cleanly in [0, duration). */
 export function walkTime(phase, { duration, lead, cycles = 1 }) {
   const turn = (phase - Math.PI / 2) / (2 * Math.PI);
-  return lead + (((turn % 1) + 1) % 1) * duration / cycles;
+  const raw = lead + (((turn % 1) + 1) % 1) * duration / cycles;
+  return duration > 0 ? ((raw % duration) + duration) % duration : 0;
 }
 
 /** A node of `root` by a rig's bone name (FBX files call Mixamo's "mixamorig:Hips"; three.js drops the colon). */
@@ -126,16 +139,45 @@ function bake(THREE, { scene, animations }, source, { forward, hipsHeight }, bak
     const frames = Math.max(2, Math.round(clip.duration * BAKE_FPS));
     const bones = Object.fromEntries(MOVED.map(n => [n, new Float32Array(frames * 4)]));
     const hips = new Float32Array(frames * 3), ahead = new Float32Array(frames);
+    // a standing clip faces her viewer: the mannequin stands turned a little aside (its hips ~13° in Idle_Loop), so the
+    // whole clip is turned by the average of that (her hips still turn with it, about the front)
+    let face = 0;
+    const legTo = {}, stance = STANCE[key];
+    if (stance) {
+      const reach = { left: new THREE.Vector3(), right: new THREE.Vector3() };
+      for (let f = 0; f < frames; f++) {
+        poseAt(clip, f / BAKE_FPS);
+        node.leftUpperLeg.getWorldPosition(v).sub(node.rightUpperLeg.getWorldPosition(w)).applyQuaternion(turn);
+        face += Math.atan2(v.z * forward, v.x * forward) / frames;
+        for (const side of ['left', 'right'])          // where each foot is from its hip joint, on average
+          reach[side].addScaledVector(node[side + 'Foot'].getWorldPosition(v).sub(node[side + 'UpperLeg'].getWorldPosition(w)), 1 / frames);
+      }
+      // the mannequin's stance is wide and staggered: each leg is swung about its hip (knee bend, sway and flat foot
+      // kept) so its foot comes `stance.wide` of the way out to the side and `stance.step` of the way ahead or back
+      const yaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), face).multiply(turn);
+      for (const side of ['left', 'right']) {
+        const a = reach[side].applyQuaternion(yaw), len = a.length();
+        const b = new THREE.Vector3(a.x * stance.wide, 0, a.z * stance.step);
+        b.y = -Math.sqrt(Math.max(0, len * len - b.x * b.x - b.z * b.z));
+        legTo[side] = { turn: new THREE.Quaternion().setFromUnitVectors(a.clone().normalize(), b.clone().normalize()), lift: b.y - a.y };
+      }
+    }
+    const front = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), face).multiply(turn);
+    // (a straighter leg reaches lower: her hips rise by as much, on average, so her feet stay on the floor)
+    const sink = stance ? -0.5 * (legTo.left.lift + legTo.right.lift) : 0;
     for (let f = 0; f < frames; f++) {
       poseAt(clip, f / BAKE_FPS);
       for (const n of MOVED) {                      // how it has turned from the T-pose, in her frame
         node[n].getWorldQuaternion(q).multiply(restInv[n]);
-        world[n] = turn.clone().multiply(q).multiply(turnInv);
+        world[n] = front.clone().multiply(q).multiply(turnInv);
       }
+      for (const side in legTo) for (const n of [side + 'UpperLeg', side + 'LowerLeg']) world[n].premultiply(legTo[side].turn);
       for (const n of MOVED) (PARENT[n] ? world[PARENT[n]].clone().invert().multiply(world[n]) : world[n]).toArray(bones[n], f * 4);
-      node.hips.getWorldPosition(v).sub(restHips).applyQuaternion(turn).multiplyScalar(scale).toArray(hips, f * 3);
+      node.hips.getWorldPosition(v).sub(restHips).applyQuaternion(front);
+      v.y += sink;
+      v.multiplyScalar(scale).toArray(hips, f * 3);
       // how far her left foot is ahead of her right, along the way she faces (to fit a walk to her steps)
-      node.leftFoot.getWorldPosition(v).sub(node.rightFoot.getWorldPosition(w)).applyQuaternion(turn);
+      node.leftFoot.getWorldPosition(v).sub(node.rightFoot.getWorldPosition(w)).applyQuaternion(front);
       ahead[f] = v.z * forward;
     }
     // when its left leg is furthest forward, and how many strides it holds (times the left leg leads)
@@ -144,7 +186,12 @@ function bake(THREE, { scene, animations }, source, { forward, hipsHeight }, bak
       if (ahead[f] > ahead[lead]) lead = f;
       if (ahead[f] > 0 && ahead[f] >= ahead[(f + frames - 1) % frames] && ahead[f] > ahead[(f + 1) % frames]) cycles++;
     }
-    baked[key] = { frames, bones, hips, duration: frames / BAKE_FPS, lead: lead / BAKE_FPS, cycles: Math.max(1, cycles) };
+    // its step: how far apart its feet are at contact (half the swing of `ahead`), over the height of its hips (no
+    // units: times her own hip height it is the step the clip would take on her)
+    let most = -Infinity, least = Infinity;
+    for (let f = 0; f < frames; f++) { most = Math.max(most, ahead[f]); least = Math.min(least, ahead[f]); }
+    baked[key] = { frames, bones, hips, duration: frames / BAKE_FPS, lead: lead / BAKE_FPS, cycles: Math.max(1, cycles),
+                   step: 0.5 * (most - least) / Math.max(1e-6, restHips.y) };
   }
   mixer.stopAllAction();
 }
@@ -173,8 +220,8 @@ export async function loadMotions(THREE, base, opts) {
   return {
     problems,
     has: key => !!baked[key],
-    /** { duration, lead, cycles } of a clip (see walkTime), or null. */
-    timing: key => baked[key] ? { duration: baked[key].duration, lead: baked[key].lead, cycles: baked[key].cycles } : null,
+    /** { duration, lead, cycles, step } of a clip (see walkTime; step: its step length over its hips' height), or null. */
+    timing: key => baked[key] ? { duration: baked[key].duration, lead: baked[key].lead, cycles: baked[key].cycles, step: baked[key].step } : null,
     /** The pose of clip `key` at time `t` (it loops) into out = { bones: {name: Quaternion}, hips: Vector3 }. */
     sample(key, t, out) {
       const c = baked[key];

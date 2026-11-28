@@ -48,9 +48,14 @@ class Health:
 
         def camera():
             v = a.vision
-            if os.environ.get("ARIA_CAMERA", "0") != "1":
-                return True, "switched off (ARIA_CAMERA=1 in Engines/.env turns it on)"
+            if not getattr(a, "camera_wanted", False):
+                return True, "switched off (Settings: Camera after school)"
+            allowed = getattr(a, "_camera_allowed", None)
+            if allowed and not allowed():
+                return True, "on after school (off now: lessons)"
             if getattr(v, "_camera_index", None) is None:
+                if getattr(v, "_running", False) and not getattr(v, "_camera_missing", True):
+                    return True, "opening the camera"
                 return False, "no camera found (set CAMERA_INDEX if you have one)"
             return True, f"camera {v._camera_index}" + (", someone is here" if v.is_present else "")
         out.append(_check("Camera", camera))
@@ -107,8 +112,10 @@ class Health:
             if not INDEX_FILE.exists():
                 return True, "document index not built yet (it builds in the background)"
             conn = sqlite3.connect(INDEX_FILE)
-            n = conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
-            conn.close()
+            try:
+                n = conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+            finally:
+                conn.close()
             return True, f"{n} documents indexed"
         out.append(_check("Files", files))
         return out

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 # ~56 tool definitions alone are ~3k tokens; Ollama's default window would silently truncate.
 # 8192 fits tools + history + a read file and stays within an 8 GB GPU next to the TTS model.
-NUM_CTX = int(os.environ.get("LLM_NUM_CTX", 12288))    # her largest request is ~10.8 k tokens (measured 2026-11-14)
+NUM_CTX = int(os.environ.get("LLM_NUM_CTX", 14336))    # all-tools retry hit 12.4k tokens after adding dev/screen tools (2026-11-28)
 # Her brain (Engines/.env ARIA_MODEL; "qwen3:8b" is the old one). The 30 B mixture-of-experts model uses ~3 B
 # parameters per word, so it runs at the 8 B's speed almost fully on the 8 GB card, and it reasons much better
 # (docs/superpowers/specs/2026-11-14-aria-bigger-brain-design.md has the measurements).
@@ -76,7 +76,7 @@ def load_chat_model():
 def vision_chat(model, messages):
     """A call to the picture model. It leaves memory right after answering, then the chat model is loaded back."""
     try:
-        return ollama.chat(model=model, messages=messages, think=False, keep_alive=0)
+        return ollama.chat(model=model, messages=messages, think=False, options={"num_predict": 160}, keep_alive=0)
     finally:
         load_chat_model()
 
@@ -143,22 +143,35 @@ class LLMEngine:
                 call_msg = {"role": "assistant", "content": msg.content or "", "tool_calls": calls}
                 messages.append(call_msg)
                 trace.append(call_msg)
+                finals = []
                 for call in calls:
                     name, args = call["function"]["name"], call["function"]["arguments"]
                     print(f"[Tools] {name}({args})")
                     result = execute(name, args)
-                    if result.startswith(FINAL_PREFIX) and len(calls) == 1:
-                        reply = result[len(FINAL_PREFIX):].strip()
-                        used.append((name, reply))
-                        trace.append({"role": "tool", "tool_name": name, "content": reply[:300]})
-                        trace.append({"role": "assistant", "content": reply})
-                        if on_text:
-                            on_text(reply)
-                        return reply, used
-                    used.append((name, result))
-                    messages.append({"role": "tool", "tool_name": name, "content": result})
-                    short = result if len(result) <= 300 else result[:300] + " …[shortened]"
-                    trace.append({"role": "tool", "tool_name": name, "content": short})
+                    actual_name = getattr(result, "tool_name", None) or name
+                    actual_args = getattr(result, "tool_args", None)
+                    if actual_name != name:
+                        call["function"]["name"] = actual_name
+                    if actual_args is not None:
+                        call["function"]["arguments"] = dict(actual_args)
+                    text = str(result)
+                    if text.startswith(FINAL_PREFIX):
+                        clean = text[len(FINAL_PREFIX):].strip()
+                        used.append((actual_name, clean))
+                        finals.append(clean)
+                        trace.append({"role": "tool", "tool_name": actual_name, "content": clean[:300]})
+                        messages.append({"role": "tool", "tool_name": actual_name, "content": clean})
+                        continue
+                    used.append((actual_name, text))
+                    messages.append({"role": "tool", "tool_name": actual_name, "content": text})
+                    short = text if len(text) <= 300 else text[:300] + " …[shortened]"
+                    trace.append({"role": "tool", "tool_name": actual_name, "content": short})
+                if finals and len(finals) == len(calls):
+                    reply = " ".join(finals)
+                    trace.append({"role": "assistant", "content": reply})
+                    if on_text:
+                        on_text(reply)
+                    return reply, used
 
             # Ran out of rounds — ask for a final answer without tools. (5 rounds: the 30 B model looks things up
             # first.) A call it still writes as text is cut; with nothing left, the last tool's own words answer.
@@ -175,13 +188,16 @@ class LLMEngine:
         if not on_text:
             return ollama.chat(model=self.model, messages=messages, tools=tools or None,
                                think=self.think, options=self.options, keep_alive=KEEP_ALIVE).message
-        content, calls = [], []
+        content, calls, leaked, tail = [], [], False, ""
         for chunk in ollama.chat(model=self.model, messages=messages, tools=tools or None,
                                  think=self.think, options=self.options, keep_alive=KEEP_ALIVE, stream=True):
             m = chunk.message
             if m.content:
                 content.append(m.content)
-                if "<tool_call>" not in "".join(content):   # a call written as text: never spoken
+                tail = (tail + m.content)[-32:]
+                if not leaked and "<tool_call>" in tail:
+                    leaked = True
+                if not leaked:   # a call written as text: never spoken
                     on_text(m.content)
             if m.tool_calls:
                 calls.extend(m.tool_calls)

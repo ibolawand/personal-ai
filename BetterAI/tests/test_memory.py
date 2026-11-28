@@ -93,3 +93,74 @@ def test_clean_up_with_nothing_to_remove(mn, memory):
     memory.save_memory("Plays guitar")
     mn.llm = type("L", (), {"find_junk_facts": lambda self, fs: []})()
     assert mn.clean_up().startswith("I went through everything")
+
+
+def test_save_memory_deduplicates_normalized_variants_and_relevant_recall_finds_deep_facts(memory):
+    memory.save_memory("Plays guitar")
+    memory.save_memory("lala plays guitar.")
+    memory.save_memory("User plays guitar!")
+    facts = memory.get_memories(50)
+    assert facts == ["Plays guitar"]
+
+    # Fill 22 other facts with higher hits so "Friend Sara likes bouldering" falls outside top-20
+    for i in range(22):
+        memory.save_memory(f"General preference number {i}")
+        memory.save_memory(f"General preference number {i}")
+    memory.save_memory("Friend Sara likes bouldering")
+
+    top20 = memory.get_memories(20)
+    assert "Friend Sara likes bouldering" not in top20
+    extra = memory.relevant_memories("Are we going bouldering with Sara?", limit=5, exclude=top20)
+    assert extra == ["Friend Sara likes bouldering"]
+
+    from ContextBuilder import ContextBuilder
+    cb = ContextBuilder(memory)
+    assert "Friend Sara likes bouldering" in cb.relevant_memories_block("bouldering with Sara")
+
+
+def test_search_messages_falls_back_to_partial_word_matches(memory):
+    memory.save_message("user", "My biology project is due Friday")
+    memory.save_message("user", "Just finished listening to music")
+    # Strict AND has 0 matches because 'exam' is absent, so partial fallback returns the biology project message
+    rows = memory.search_messages(["biology", "project", "exam"])
+    assert len(rows) == 1
+    assert "biology project" in rows[0][3]
+
+
+def test_sqlite_uses_wal_and_indexes_and_tool_engine_coerces_scalar_args(memory):
+    with memory._connect() as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+        assert mode in ("wal", "memory")
+        idxs = {r[1] for r in conn.execute("PRAGMA index_list(messages)")}
+        assert "idx_messages_ts" in idxs
+
+    from Engines.Tool_Engine import ToolEngine
+    te = ToolEngine.__new__(ToolEngine)
+    te._phone = False
+    te.PROTECTED = set()
+    te.UNDOABLE = set()
+    te.undo = None
+    te.on_action = None
+    seen = {}
+    te._registry = {
+        "demo": {
+            "handler": lambda count, ratio, flag: (seen.update(count=count, ratio=ratio, flag=flag) or "ok"),
+            "schema": {
+                "function": {
+                    "name": "demo",
+                    "parameters": {
+                        "properties": {
+                            "count": {"type": "integer"},
+                            "ratio": {"type": "number"},
+                            "flag": {"type": "boolean"},
+                        }
+                    },
+                }
+            },
+        }
+    }
+    assert te.execute("demo", {"count": "15", "ratio": "0.5", "flag": "true", "bogus": 1}) == "ok"
+    assert seen == {"count": 15, "ratio": 0.5, "flag": True}
+
+    from Engines.Companion import BODY
+    assert "lean" not in BODY.values() and "rock" not in BODY.values()

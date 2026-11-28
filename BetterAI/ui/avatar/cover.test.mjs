@@ -12,9 +12,12 @@ function callbacks() {
     stageX: 0, stageY: 0, pxPerUnit: 400, t: 1,
   });
   const end = page.match(/^function endHide\(\) \{[\s\S]*?^\}/m)[0];
-  const methods = ['setCover', 'stopTrip', 'unhide'].map(name =>
+  // what of her box shows: clip.mjs, and the page's two rectangles and applyClip
+  const clip = readFileSync(new URL('./clip.mjs', import.meta.url), 'utf8').replace(/^export /m, '');
+  const apply = page.match(/^let keepRect[^\n]*\nfunction applyClip\(\) \{[\s\S]*?^\}/m)[0];
+  const methods = ['setCover', 'setClip', 'stopTrip', 'unhide'].map(name =>
     page.match(new RegExp(`^  ${name}\\([^\\n]*\\) \\{[\\s\\S]*?^  \\},`, 'm'))[0]);
-  runInContext(`${end}\nwindow.aria = {${methods.join('\n')}};`, context);
+  runInContext(`${clip}\n${apply}\n${end}\nwindow.aria = {${methods.join('\n')}};`, context);
   return context;
 }
 const cover = { left: 0, top: 260, right: 300, bottom: 520 };
@@ -55,4 +58,16 @@ test('a screen change can cancel a panel jump and discard its lower-body cover',
   assert.deepEqual(Array.from(c.window.ariaTravel), [12, 0, false, 200]);
   c.window.aria.setCover(cover);
   assert.equal(c.canvas.style.clipPath, '', 'a delayed cover cannot crop her after relocation');
+});
+
+test('inside an app her clip stays when a cover comes and goes', () => {
+  const c = callbacks();
+  c.window.aria.setClip({ left: 0, top: 40, right: 280, bottom: 520 });
+  assert.equal(c.canvas.style.clipPath, 'path("M0 40 H280 V520 H0 Z")');
+  c.window.aria.setCover(cover);
+  assert.equal(c.canvas.style.clipPath, 'path(evenodd, "M0 40 H280 V520 H0 Z M0 260 H280 V520 H0 Z")');
+  c.window.aria.unhide();
+  assert.equal(c.canvas.style.clipPath, 'path("M0 40 H280 V520 H0 Z")');
+  c.window.aria.setClip(null);
+  assert.equal(c.canvas.style.clipPath, '');
 });

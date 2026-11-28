@@ -191,6 +191,23 @@ def active_window_rect():
         return None
 
 
+def active_window_info():
+    """(window id, wm_class, title, pid) of the window in front, or None (no X, nothing active)."""
+    try:
+        d, root, prop = _x()
+        wid = (prop(root, "_NET_ACTIVE_WINDOW") or [0])[0]
+        if not wid:
+            return None
+        win = d.create_resource_object("window", wid)
+        wm_class = ((win.get_wm_class() or ("", ""))[1] or "").lower()
+        raw = win.get_full_property(d.intern_atom("_NET_WM_NAME"), d.intern_atom("UTF8_STRING"))
+        title = raw.value.decode("utf-8", "replace") if raw is not None and isinstance(raw.value, bytes) else ""
+        pid = (prop(win, "_NET_WM_PID") or [0])[0]
+        return wid, wm_class, title, pid
+    except Exception:
+        return None
+
+
 def any_maximized(own=None):
     """Is an app maximized (or fullscreen) on the current workspace? (Then she may sit on the bottom panel.)"""
     try:
@@ -320,6 +337,153 @@ def on_every_desktop(wid):
         win.change_property(atom, d.intern_atom("CARDINAL"), 32, [EVERY_DESKTOP])
         event = xevent.ClientMessage(window=wid, client_type=atom, data=(32, [EVERY_DESKTOP, 2, 0, 0, 0]))
         root.send_event(event, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        d.flush()
+        return True
+    except Exception:
+        return False
+
+
+def visible_icons(icons, windows):
+    """Mark real desktop icons with `covered=True` when any normal open window overlaps their grid spot."""
+    out = []
+    for ic in icons or ():
+        x, y = ic.get("x"), ic.get("y")
+        cov = False
+        if isinstance(x, (int, float)) and isinstance(y, (int, float)):
+            for w in windows or ():
+                rect = getattr(w, "rect", w)
+                if rect.left <= x <= rect.right and rect.top <= y <= rect.bottom:
+                    cov = True
+                    break
+        out.append({**ic, "covered": cov})
+    return out
+
+
+def read_desktop_icons(desktop_dir=None):
+    """Read real Desktop icons and their Cinnamon/Nemo screen coordinates via GIO."""
+    import os
+    import subprocess
+    folder = os.path.expanduser(desktop_dir or "~/Desktop")
+    if not os.path.isdir(folder):
+        return []
+    entries = []
+    for name in sorted(os.listdir(folder)):
+        if name.startswith("."):
+            continue
+        entries.append(os.path.join(folder, name))
+    if not entries:
+        return []
+    try:
+        raw = subprocess.check_output(
+            ["gio", "info", "-a", "metadata::nemo-icon-position,standard::display-name,standard::type", *entries],
+            text=True, stderr=subprocess.DEVNULL, timeout=1.5,
+        )
+    except Exception:
+        return []
+
+    out = []
+    cur = {}
+    for line in raw.splitlines() + [""]:
+        if not line.strip():
+            if cur.get("path") and "x" in cur and "y" in cur:
+                out.append(cur)
+            cur = {}
+            continue
+        if line.startswith("uri: "):
+            uri = line[5:].strip()
+            if uri.startswith("file://"):
+                from urllib.parse import unquote
+                p = unquote(uri[7:])
+                cur = {"id": os.path.basename(p), "name": os.path.basename(p), "path": p, "kind": "file"}
+        elif "standard::display-name:" in line and cur:
+            cur["name"] = line.split(":", 2)[-1].strip()
+        elif "standard::type:" in line and cur:
+            tval = line.split(":", 2)[-1].strip()
+            if tval == "2":
+                cur["kind"] = "dir"
+            elif cur.get("path", "").endswith(".desktop"):
+                cur["kind"] = "app"
+        elif "metadata::nemo-icon-position:" in line and cur:
+            pos = line.split(":", 2)[-1].strip()
+            if "," in pos:
+                try:
+                    xs, ys = pos.split(",", 1)
+                    cur["x"] = int(xs.strip())
+                    cur["y"] = int(ys.strip())
+                except ValueError:
+                    pass
+    return out
+
+
+def move_desktop_icon(path, x, y, screen=(0, 0, 1920, 1080)):
+    """Move a real desktop icon's Nemo grid coordinate via GIO, clamped safely inside `screen`."""
+    import subprocess
+    s_left, s_top, s_right, s_bottom = screen
+    nx = max(int(s_left) + 32, min(int(s_right) - 80, int(round(x))))
+    ny = max(int(s_top) + 24, min(int(s_bottom) - 96, int(round(y))))
+    try:
+        subprocess.check_call(
+            ["gio", "set", str(path), "metadata::nemo-icon-position", f"{nx},{ny}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5,
+        )
+        return nx, ny
+    except Exception:
+        return None
+
+
+def nudge_window(wid, dx, dy, screen=(0, 0, 1920, 1080), own=None):
+    """Physically slide a floating X11 application window by `(dx, dy)` pixels inside `screen`."""
+    if not wid or wid == own:
+        return None
+    try:
+        from Xlib import X
+        from Xlib.protocol import event as xevent
+        d, root, prop = _x()
+        atom = d.intern_atom
+        win = d.create_resource_object("window", int(wid))
+        skip = {atom(n) for n in _SKIP_STATES} | {atom("_NET_WM_STATE_MAXIMIZED_HORZ")}
+        if skip & set(prop(win, "_NET_WM_STATE")):
+            return None
+        normal = atom("_NET_WM_WINDOW_TYPE_NORMAL")
+        types = prop(win, "_NET_WM_WINDOW_TYPE")
+        if types and normal not in types:
+            return None
+        rect = _where(win, root, prop)
+        w = max(80, rect.right - rect.left)
+        h = max(80, rect.bottom - rect.top)
+        s_left, s_top, s_right, s_bottom = screen
+        nx = max(int(s_left) + 8, min(int(s_right) - w - 8, int(round(rect.left + dx))))
+        ny = max(int(s_top) + 8, min(int(s_bottom) - h - 8, int(round(rect.top + dy))))
+        if nx == rect.left and ny == rect.top:
+            return None
+        # NorthWest gravity places the outer frame, which is not the visible edge `_where` reports: a window
+        # manager frame sits outside the client, a client-side shadow inside it. Send the outer frame position
+        # shifted by the wanted move, or every push would also slide the window by its shadow width.
+        at = win.translate_coords(root, 0, 0)
+        fl, _, ft, _ = (prop(win, "_NET_FRAME_EXTENTS") + [0, 0, 0, 0])[:4]
+        outer_x, outer_y = -at.x - fl, -at.y - ft
+        mr = atom("_NET_MOVERESIZE_WINDOW")
+        flags = 1 | (1 << 8) | (1 << 9)
+        ev = xevent.ClientMessage(window=int(wid), client_type=mr,
+                                  data=(32, [flags, outer_x + nx - rect.left, outer_y + ny - rect.top, 0, 0]))
+        root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        d.flush()
+        return (rect.left, rect.top, nx, ny)
+    except Exception:
+        return None
+
+
+def focus_window(wid):
+    """Activate and raise an open X11 window cleanly."""
+    if not wid:
+        return False
+    try:
+        from Xlib import X
+        from Xlib.protocol import event as xevent
+        d, root, _ = _x()
+        atom = d.intern_atom("_NET_ACTIVE_WINDOW")
+        ev = xevent.ClientMessage(window=int(wid), client_type=atom, data=(32, [1, X.CurrentTime, 0, 0, 0]))
+        root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
         d.flush()
         return True
     except Exception:

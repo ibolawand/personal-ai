@@ -59,6 +59,15 @@ class ContextBuilder:
             time_context += " It's very late at night."
         return f"{time_context} {self._time_apart_str(self.memory.get_last_seen())}."
 
+    def relevant_memories_block(self, user_input: str, top_limit: int = 20, limit: int = 5) -> str:
+        """Extra saved facts relevant to `user_input` that weren't in the cached top-`top_limit` system prompt."""
+        finder = getattr(self.memory, "relevant_memories", None)
+        if not finder or not user_input:
+            return ""
+        top = self.memory.get_memories(top_limit)
+        extra = finder(user_input, limit=limit, exclude=top)
+        return "; ".join(extra) if extra else ""
+
     def _your_day(self, time_of_day):
         """Real things Aria can say when asked how she is, so she doesn't invent a life."""
         try:

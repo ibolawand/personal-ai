@@ -10,6 +10,7 @@ which would fight over the camera and mic. It sends a command to the running one
     quit    shut Aria down
     capture open the quick capture box (Ctrl+Alt+N)
     ping    nothing; only checks that Aria is running (MyNotion's Start: she starts without the orb)
+    act:X   her avatar does X now (a dev check: `python -m ui.instance act:perch`; gestures, perch, sit:1, stand, hopDown)
 """
 
 import os
@@ -48,7 +49,7 @@ def listen(on_command):
                 with conn:
                     conn.settimeout(1.0)
                     cmd = conn.recv(64).decode(errors="ignore").strip()
-                if cmd in COMMANDS:
+                if cmd in COMMANDS or (cmd.startswith("act:") and len(cmd) < 40):
                     on_command(cmd)
             except OSError:
                 break

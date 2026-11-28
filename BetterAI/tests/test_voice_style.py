@@ -4,7 +4,7 @@ import random
 import pytest
 
 from Engines import VoiceStyle as V
-from Engines.voice_engine import style_voices
+from Engines.voice_engine import VoiceEngine, style_voices
 
 
 def test_delivery_profiles_slow_and_soften_without_changing_words():
@@ -129,3 +129,51 @@ def test_expressive_voice_preserves_base_identity():
         def load_single_voice(self, name): return 0.0
     voices = style_voices(Pipeline(), 1.0, max_share=.22)
     assert voices and all(v >= .78 for v in voices.values())
+
+
+def test_body_moods_come_from_the_voice_emotions():
+    assert V.body_mood("excited") == ("excited", 0.90)
+    assert V.body_mood("happy") == ("happy", 0.75)
+    assert V.body_mood("teasing") == ("amused", 0.70)
+    assert V.body_mood("sad") == ("sad", 0.75)
+    assert V.body_mood("soft") == ("shy", 0.35)          # soft is a weak shy
+    assert V.body_mood("curious") == ("curious", 0.70)
+    assert V.body_mood("thinking") == ("thinking", 0.70)
+    assert V.body_mood("neutral") is None
+    assert V.body_mood("laugh") is None
+
+
+def test_the_overall_mood_is_a_slow_base_with_three_angry_strengths():
+    assert V.mood_base("annoyed") == ("angry", 0.30)
+    assert V.mood_base("angry") == ("angry", 0.55)
+    assert V.mood_base("furious") == ("angry", 0.80)
+    assert V.mood_base("happy") == ("happy", 0.25)
+    assert V.mood_base("good") is None and V.mood_base("neutral") is None
+
+
+def test_main_emotion_of_a_text_only_reply():
+    assert V.main_emotion("I'm so sorry. That sounds rough.") == "sad"
+    assert V.main_emotion("Wow, you passed! That's amazing.") == "excited"
+    assert V.main_emotion("Done, milk's on the list!") == "happy"
+    assert V.main_emotion("The meeting is at three.") == "neutral"
+    assert V.main_emotion("I miss you. That's great.") == "sad"    # a tie keeps the first non-neutral feeling
+    assert V.main_emotion("The meeting is at three.", "sad") == "soft"
+    assert V.main_emotion("") == "neutral"
+
+
+class _BodyUI:
+    def __init__(self):
+        self.calls = []
+
+    def set_body_mood(self, name, strength, seconds, base=False):
+        self.calls.append((name, strength, seconds, base))
+
+
+def test_a_voice_piece_sends_its_style_to_the_body(monkeypatch):
+    import numpy as np
+    voice = VoiceEngine.__new__(VoiceEngine)
+    voice.controller = _BodyUI()
+    voice._body_mood("sad", np.zeros(24000, dtype=np.float32), 24000)
+    voice._body_mood("neutral", np.zeros(24000, dtype=np.float32), 24000)
+    voice._body_mood("laugh", np.zeros(24000, dtype=np.float32), 24000)
+    assert voice.controller.calls == [("sad", 0.75, 1.2, False)]
